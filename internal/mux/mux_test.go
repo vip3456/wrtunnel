@@ -2,6 +2,7 @@ package mux
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -125,6 +126,49 @@ func dcChanPair() (*dcChan, *dcChan) {
 	b := &dcChan{inbox: make(chan []byte, 8192), done: make(chan struct{})}
 	a.peer, b.peer = b, a
 	return a, b
+}
+
+// TestMuxLargeWriteSplitsFrames verifies that a Write larger than one
+// frame (io.Copy hands us 32 KiB buffers; the frame limit is 16 KiB) is
+// split into multiple frames instead of killing the peer's read loop.
+func TestMuxLargeWriteSplitsFrames(t *testing.T) {
+	a1, a2 := dcChanPair()
+
+	p1, p2 := net.Pipe()
+	defer p1.Close()
+	defer p2.Close()
+
+	m2 := New(a2, func(stream uint32, service uint16) io.ReadWriteCloser {
+		return p1
+	})
+	defer m2.Close()
+
+	const total = 1 << 20 // 1 MiB
+	payload := make([]byte, total)
+	_, _ = rand.Read(payload)
+
+	m1 := New(a1, nil)
+	defer m1.Close()
+	s, err := m1.Open(8080)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// one oversized Write: previously this sent a single 1 MiB frame and
+	// aborted the peer's read loop with ErrFrameTooLarge
+	go func() {
+		if _, err := s.Write(payload); err != nil {
+			t.Errorf("large write: %v", err)
+		}
+	}()
+
+	got := make([]byte, total)
+	if _, err := io.ReadFull(p2, got); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatal("large transfer corrupted")
+	}
 }
 
 // TestMuxSlowConsumerNoDataLoss verifies that a slow downstream consumer

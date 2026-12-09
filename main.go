@@ -145,8 +145,12 @@ func runClient(args []string, visitor bool) {
 	configPath := fs.String("config", envOr("WRTUNNEL_CONFIG", ""), "client config JSON file providing server/community/password and defaults")
 	exposes := new(stringList)
 	fs.Var(exposes, "expose", "local TCP address to expose, e.g. 127.0.0.1:8080 (repeatable)")
+	exposesUDP := new(stringList)
+	fs.Var(exposesUDP, "expose-udp", "local UDP address to expose, e.g. 127.0.0.1:53 (repeatable)")
 	forwards := new(stringList)
-	fs.Var(forwards, "forward", "forward spec: localPort:servicePort (auto peer) or localAddr:peerID:servicePort (repeatable)")
+	fs.Var(forwards, "forward", "TCP forward spec: localPort:servicePort (auto peer) or localAddr:peerID:servicePort (repeatable)")
+	forwardsUDP := new(stringList)
+	fs.Var(forwardsUDP, "forward-udp", "UDP forward spec: localPort:servicePort (auto peer) or localAddr:peerID:servicePort (repeatable)")
 	forceRelay := fs.Bool("force-relay", false, "skip P2P and always relay through the server")
 	autoCreate := fs.Bool("auto-create", true, "create the community on the server if it does not exist (disable with --auto-create=false)")
 	p2pTimeout := fs.Duration("p2p-timeout", 15*time.Second, "time to wait for direct P2P before relaying")
@@ -162,13 +166,15 @@ func runClient(args []string, visitor bool) {
 	// flags did not set explicitly. Flags (and env vars via their
 	// defaults) still win over the file.
 	type clientConfigFile struct {
-		Server     string   `json:"server"`
-		Community  string   `json:"community"`
-		Password   string   `json:"password"`
-		Exposes    []string `json:"exposes"`
-		Forwards   []string `json:"forwards"`
-		ICE        []string `json:"ice"`
-		ForceRelay bool     `json:"forceRelay"`
+		Server      string   `json:"server"`
+		Community   string   `json:"community"`
+		Password    string   `json:"password"`
+		Exposes     []string `json:"exposes"`
+		ExposesUDP  []string `json:"exposesUdp"`
+		Forwards    []string `json:"forwards"`
+		ForwardsUDP []string `json:"forwardsUdp"`
+		ICE         []string `json:"ice"`
+		ForceRelay  bool     `json:"forceRelay"`
 	}
 	var fileCfg clientConfigFile
 	if *configPath != "" {
@@ -195,8 +201,14 @@ func runClient(args []string, visitor bool) {
 	if len(*exposes) == 0 {
 		*exposes = fileCfg.Exposes
 	}
+	if len(*exposesUDP) == 0 {
+		*exposesUDP = fileCfg.ExposesUDP
+	}
 	if len(*forwards) == 0 {
 		*forwards = fileCfg.Forwards
+	}
+	if len(*forwardsUDP) == 0 {
+		*forwardsUDP = fileCfg.ForwardsUDP
 	}
 	if len(ice) == 0 {
 		ice = fileCfg.ICE
@@ -205,24 +217,16 @@ func runClient(args []string, visitor bool) {
 		*forceRelay = fileCfg.ForceRelay
 	}
 
-	if !visitor && len(*exposes) == 0 {
-		fmt.Fprintln(os.Stderr, "at least one --expose is required")
+	if !visitor && len(*exposes) == 0 && len(*exposesUDP) == 0 {
+		fmt.Fprintln(os.Stderr, "at least one --expose (or --expose-udp) is required")
 		os.Exit(2)
 	}
-	if visitor && len(*forwards) == 0 {
-		fmt.Fprintln(os.Stderr, "at least one --forward is required")
+	if visitor && len(*forwards) == 0 && len(*forwardsUDP) == 0 {
+		fmt.Fprintln(os.Stderr, "at least one --forward (or --forward-udp) is required")
 		os.Exit(2)
 	}
 	if *server == "" || *community == "" || *password == "" {
 		fmt.Fprintln(os.Stderr, "--server, --community and --password are required (flags, WRTUNNEL_* env vars or a --config file)")
-		os.Exit(2)
-	}
-	if visitor && len(*forwards) == 0 {
-		fmt.Fprintln(os.Stderr, "at least one --forward is required")
-		os.Exit(2)
-	}
-	if *server == "" || *community == "" || *password == "" {
-		fmt.Fprintln(os.Stderr, "--server, --community and --password are required")
 		os.Exit(2)
 	}
 
@@ -247,6 +251,7 @@ func runClient(args []string, visitor bool) {
 		Password:   *password,
 		Key:        *key,
 		Exposes:    *exposes,
+		ExposesUDP: *exposesUDP,
 		ICE:        ice,
 		ForceRelay: *forceRelay,
 		P2PTimeout: *p2pTimeout,
@@ -258,6 +263,9 @@ func runClient(args []string, visitor bool) {
 	if !visitor {
 		for _, e := range *exposes {
 			fmt.Fprintf(os.Stderr, "exposing %s on community %s\n", e, *community)
+		}
+		for _, e := range *exposesUDP {
+			fmt.Fprintf(os.Stderr, "exposing %s (udp) on community %s\n", e, *community)
 		}
 	}
 
@@ -279,44 +287,7 @@ func runClient(args []string, visitor bool) {
 	defer stop()
 
 	for _, spec := range *forwards {
-		// Two forms are accepted:
-		//   localPort:servicePort                (peer auto-discovered)
-		//   localAddr:peerID:servicePort         (explicit peer)
-		// localAddr itself may contain a colon (IPv6), so split from the right.
-		parts := strings.Split(spec, ":")
-		var fwd tunnel.ForwardSpec
-		switch len(parts) {
-		case 2: // shorthand
-			local, err1 := strconv.Atoi(parts[0])
-			service, err2 := strconv.Atoi(parts[1])
-			if err1 != nil || err2 != nil || local < 1 || local > 65535 || service < 1 || service > 65535 {
-				fmt.Fprintf(os.Stderr, "invalid forward spec %q (want localPort:servicePort or localAddr:peerID:servicePort)\n", spec)
-				os.Exit(2)
-			}
-			fwd = tunnel.ForwardSpec{Listen: fmt.Sprintf("127.0.0.1:%d", local), Peer: "auto", Service: uint16(service)}
-		default: // legacy: listenAddr:peerID:servicePort
-			if len(parts) < 3 {
-				fmt.Fprintf(os.Stderr, "invalid forward spec %q (want localPort:servicePort or localAddr:peerID:servicePort)\n", spec)
-				os.Exit(2)
-			}
-			service, err := strconv.Atoi(parts[len(parts)-1])
-			if err != nil || service < 1 || service > 65535 {
-				fmt.Fprintf(os.Stderr, "invalid service port in %q\n", spec)
-				os.Exit(2)
-			}
-			listen := strings.Join(parts[:len(parts)-2], ":")
-			if !strings.Contains(listen, ":") {
-				// "port:peer:service"? treat first numeric segment as port
-				if p, err := strconv.Atoi(listen); err == nil {
-					listen = fmt.Sprintf("127.0.0.1:%d", p)
-				}
-			}
-			fwd = tunnel.ForwardSpec{
-				Listen:  listen,
-				Peer:    parts[len(parts)-2],
-				Service: uint16(service),
-			}
-		}
+		fwd := parseForwardSpec(spec)
 		go func(spec tunnel.ForwardSpec) {
 			if err := t.ServeListener(ctx, spec); err != nil {
 				fmt.Fprintf(os.Stderr, "forward %s: %v\n", spec.Listen, err)
@@ -324,10 +295,61 @@ func runClient(args []string, visitor bool) {
 		}(fwd)
 		fmt.Fprintf(os.Stderr, "forwarding %s -> %s service %d\n", fwd.Listen, fwd.Peer, fwd.Service)
 	}
+	for _, spec := range *forwardsUDP {
+		fwd := parseForwardSpec(spec)
+		go func(spec tunnel.ForwardSpec) {
+			if err := t.ServeUDPForward(ctx, spec); err != nil {
+				fmt.Fprintf(os.Stderr, "udp forward %s: %v\n", spec.Listen, err)
+			}
+		}(fwd)
+		fmt.Fprintf(os.Stderr, "udp forwarding %s -> %s service %d\n", fwd.Listen, fwd.Peer, fwd.Service)
+	}
 
 	if err := t.Open(ctx); err != nil {
 		fmt.Fprintln(os.Stderr, "tunnel:", err)
 		os.Exit(1)
+	}
+}
+
+// parseForwardSpec accepts two forms (shared by TCP and UDP forwards):
+//
+//	localPort:servicePort        (peer auto-discovered)
+//	localAddr:peerID:servicePort (explicit peer)
+//
+// localAddr itself may contain a colon (IPv6), so it is split from the right.
+func parseForwardSpec(spec string) tunnel.ForwardSpec {
+	parts := strings.Split(spec, ":")
+	switch len(parts) {
+	case 2: // shorthand
+		local, err1 := strconv.Atoi(parts[0])
+		service, err2 := strconv.Atoi(parts[1])
+		if err1 != nil || err2 != nil || local < 1 || local > 65535 || service < 1 || service > 65535 {
+			fmt.Fprintf(os.Stderr, "invalid forward spec %q (want localPort:servicePort or localAddr:peerID:servicePort)\n", spec)
+			os.Exit(2)
+		}
+		return tunnel.ForwardSpec{Listen: fmt.Sprintf("127.0.0.1:%d", local), Peer: "auto", Service: uint16(service)}
+	default: // legacy: listenAddr:peerID:servicePort
+		if len(parts) < 3 {
+			fmt.Fprintf(os.Stderr, "invalid forward spec %q (want localPort:servicePort or localAddr:peerID:servicePort)\n", spec)
+			os.Exit(2)
+		}
+		service, err := strconv.Atoi(parts[len(parts)-1])
+		if err != nil || service < 1 || service > 65535 {
+			fmt.Fprintf(os.Stderr, "invalid service port in %q\n", spec)
+			os.Exit(2)
+		}
+		listen := strings.Join(parts[:len(parts)-2], ":")
+		if !strings.Contains(listen, ":") {
+			// "port:peer:service"? treat first numeric segment as port
+			if p, err := strconv.Atoi(listen); err == nil {
+				listen = fmt.Sprintf("127.0.0.1:%d", p)
+			}
+		}
+		return tunnel.ForwardSpec{
+			Listen:  listen,
+			Peer:    parts[len(parts)-2],
+			Service: uint16(service),
+		}
 	}
 }
 

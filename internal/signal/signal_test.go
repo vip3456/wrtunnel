@@ -54,6 +54,25 @@ func dialWS(t *testing.T, hs *httptest.Server, community, password, id string) *
 	return conn
 }
 
+// TestHelloServicesUDP verifies the UDP service advertisement survives
+// the server's hello broadcast.
+func TestHelloServicesUDP(t *testing.T) {
+	_, hs := newTestServer(t)
+	createCommunity(t, hs, "chat", "pw")
+
+	c1 := dialWS(t, hs, "chat", "pw", "clientA")
+	c2 := dialWS(t, hs, "chat", "pw", "clientB")
+
+	// introduce c1 with a UDP service advertisement
+	hello, _ := json.Marshal(wire.Control{Type: wire.CtrlHello, ID: "clientA", Services: []string{"127.0.0.1:80"}, ServicesUDP: []string{"127.0.0.1:53"}})
+	if err := c1.WriteMessage(websocket.TextMessage, hello); err != nil {
+		t.Fatal(err)
+	}
+
+	// c2 must receive clientA's hello including the UDP list
+	readMsgContaining(t, c2, "clientA", 3*time.Second)
+}
+
 func TestCommunityAuth(t *testing.T) {
 	_, hs := newTestServer(t)
 

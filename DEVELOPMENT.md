@@ -1,6 +1,6 @@
 # wrtunnel 开发全过程记录
 
-> 本文记录 wrtunnel 从立项到 v2.1.0 的完整开发历程：需求来源、架构决策、每个版本做了什么、
+> 本文记录 wrtunnel 从立项到 v2.2.0 的完整开发历程：需求来源、架构决策、每个版本做了什么、
 > 发现并修复的关键 bug、测试方法论与已知限制。作为项目的技术档案与后续迭代的上下文。
 
 ## 0. 项目概况
@@ -9,7 +9,7 @@
 | --- | --- |
 | 产品 | wrtunnel —— 基于 WebRTC 的内网穿透 / 端口转发工具 |
 | 语言 | Go（单二进制，CGO 关闭，纯静态编译） |
-| 版本 | v2.1.0（本档记录终点） |
+| 版本 | v2.2.0（本档记录终点） |
 | 依赖 | gorilla/websocket、pion/webrtc/v3 及其传递依赖 |
 | 参考 | [pojntfx/weron](https://github.com/pojntfx/weron)（架构启发，代码为自研实现） |
 | 核心特性 | 免组网（双方主动连出到信令服务器）、P2P 优先 + relay 兜底、
@@ -228,6 +228,60 @@ KCP 多传输竞争（无对应需求）；webrtc-rs 特有 bug 规避（pion �
 - 进程级冒烟 9 项全过：默认 STUN 下 P2P 打通且日志可见 srflx 候选（真实公网反射地址）、
   强制 relay、`--ice none` 环回 P2P、非法 `--ice` 告警、默认运行无告警、连续请求无失败。
 
+## 8.5 v2.2.0 —— 精读 rtctunnel 源码后的功能扩展
+
+**需求背景**：要求精读 github.com/rtctunnel/rtctunnel 源码（Ben Johnson 的 WebRTC 隧道 PoC，
+约 2000 行）与 wrtunnel 对比、借鉴优点。对比结论：rtctunnel 的 UDP 转发、吞吐基准、
+配置 0600、密钥对身份模型四项有价值；其每连接一 DC、非 trickle ICE、静态双端路由表均劣于
+wrtunnel 现有设计（确认不采纳）。
+
+### 采纳与实施
+
+| # | 借鉴项 | 实施 |
+| --- | --- | --- |
+| 1 | UDP 转发 | **v2.2.0 主功能**（见下），且比 rtctunnel 更正确：rtctunnel 把 UDP 塞进 ordered+reliable DC（丢失 UDP 低延迟语义），wrtunnel 用独立非有序、`MaxRetransmits=0` 的不可靠 DC |
+| 2 | 配置文件 0600 | 核对：wrtunnel 服务端 SaveConfig 已是 `0o600`（临时文件原子替换），客户端配置只读不写，无需改动 |
+| 3 | 吞吐基准 | 新增 `scripts/bench.ps1`（自包含：HttpListener 流式端点 + curl 计速，P2P/relay 双模式，上下行） |
+| 4 | 每对 peer 独立信令密钥 | **留作 3.0 协议演进**（见 §11），本次不动协议 |
+
+### 实施过程中发现并修复的历史 bug（benchmark 首跑暴露）
+
+**mux 大帧 bug（严重，v1.0.0 起）**：`stream.Write` 把整个写入缓冲作为单帧发送，而
+io.Copy 默认 32KB 缓冲 > 16KB 帧上限，接收端 readLoop 缓冲不足 → `ErrFrameTooLarge` →
+**整条链路的 readLoop 死亡**。任何超过一个帧的传输都会瞬间断流；此前所有测试响应均小于
+16KB 故从未暴露。修复：按 `maxPayload = maxFrame - frameHeader`（16373B）拆帧，
+新增 1MB 大载荷回归单测。修复后基准：P2P 下载 24.6MB/s、上传 9.7MB/s；relay 12.5/8.0 MB/s。
+
+### UDP 转发实现要点
+
+- **通道**：每条链路（P2P 或 relay）并行两条 DataChannel——有序可靠 mux（TCP）+
+  非有序 `MaxRetransmits=0` 不可靠（UDP，label `wrtunnel-udp[:peer]`）；通道校验按 label 分支；
+- **帧格式**：`1B 类型 + 4B 会话 ID + 2B 服务端口 + 载荷`，一 SCTP 消息一帧（无 mux）；
+- **会话**：对称设计，两侧同构——收到 open（expose 侧）则按服务白名单 `DialUDP`；
+  visitor 侧按客户端地址建绑定，回程按会话 ID 路由到共享 listener socket；
+  空闲 60s 双向回收（visitor reaper + expose 读超时）；载荷上限 60KB；
+- **relay 桥接**：服务端按 label 分两套配对表（bridges/bridgesUDP + parked/parkedUDP），
+  handleRelayOk 成对创建，桥接仍是透明双向 io.Copy；
+- **协议**：hello 控制帧新增 `servicesUdp` 字段（JSON 向后兼容，旧对端忽略）；
+  服务端广播同步携带（实施中修复了首版丢字段的 bug）；
+- **CLI**：`--expose-udp` / `--forward-udp`（短格式自动发现 + 完整格式），
+  配置文件 `exposesUdp`/`forwardsUdp`；forward 解析抽为 parseForwardSpec 供 TCP/UDP 共用。
+
+### 实施中修复的三个新 bug（开发过程中逐一暴露）
+
+1. 服务端广播 hello 丢弃 `servicesUdp` 字段（clientConn 未存储）→ UDP 服务永远不可发现；
+2. relay 桥 UDP key 多了前导冒号（label TrimPrefix 残留 `:peer`）→ 桥永不配对；
+3. `attachUDP` 依赖链路激活状态，而 UDP DC 常先于 mux DC open → DC 被误关。
+
+### 验证
+
+- 单测：UDP 帧编解码、双端会话层闭环（真 UDP socket）、未暴露服务拒绝、大载荷拆帧；
+- 协商测试：验证 pion 应答方看到的 UDP DC 属性（ordered=false、MaxRetransmits=0）；
+- e2e：UDP 转发 P2P + relay 两种链路 roundtrip；
+- 进程级冒烟 6/6：TCP 基线、TCP 16MB（拆帧修复验证）、UDP P2P、UDP relay、
+  同链路 TCP+UDP 混合；
+- 全量回归 5 测试包全绿，gofmt/vet 干净，11 平台重建。
+
 ## 9. 已知限制与未验证项（如实声明）
 
 - **race detector 未运行**：本机（云电脑）无 C 工具链，并发正确性靠人工多遍审查 + 行为测试保障；
@@ -240,6 +294,8 @@ KCP 多传输竞争（无对应需求）；webrtc-rs 特有 bug 规避（pion �
 - **flag 显式覆盖边界**：`--force-relay=false` 显式传参时配置文件的 forceRelay:true 依然生效
   （"非空才生效"语义），影响极小但存在；
 - **relay 模式数据在服务端可见明文**：设计使然，请部署在自有可信机器（README 安全章节已说明）；
+- **UDP 为尽力而为**：不可靠通道上数据报可能丢失/乱序（UDP 语义本身如此），单数据报上限
+  60KB；面板暂未区分展示 UDP 会话数（后续候选）；
 - 控制台/面板 token 走明文 HTTP，公网部署请挂 TLS 反代。
 
 ## 10. 里程碑一览
@@ -255,11 +311,26 @@ KCP 多传输竞争（无对应需求）；webrtc-rs 特有 bug 规避（pion �
 | v2.0.0 | 全量审查 | 命令大幅简化、6 项并发/资源修复、配置中心化 |
 | v2.0.1 | 全量测试 | 19+17 测试体系全绿、死代码清理、文案同步 |
 | v2.1.0 | RustDesk 借鉴 | mux 不丢帧 + 别名 bug 修复、Disconnected 瞬态化、relay 限流、通道模式校验、内置默认 STUN |
+| v2.2.0 | rtctunnel 借鉴 | UDP 转发（不可靠 DC + 会话层）、mux 大帧 bug 修复、吞吐基准脚本、3.0 独立信令密钥设计定型 |
 
 ## 11. 后续候选方向
 
+### 3.0 协议演进：每对 peer 独立信令密钥（设计定型，待实施）
+
+**动机**：现协议中同一社区所有成员共享社区密码派生的对称密钥，任意成员可解密其他成员的
+P2P 信令（暴露 SDP、内网 IP 候选；数据面 DTLS 仍端到端安全）。借鉴 rtctunnel 的密钥对模型
+后确定改造方案：
+
+- 密钥：`HKDF-SHA256(社区密码, salt="wrtunnel-v3", info=sorted(peerA, peerB))` 派生每对
+  peer 的独立 256-bit 信令密钥；成员之间无法解密他人信令，服务器仍只见密文；
+- 兼容性：hello 帧携带协议版本号，新旧客户端混部时回落到 v2 共享密钥（不升级则不隔离）；
+- 影响面：wire.Encrypt/Decrypt、信令握手、服务端零改动；主版本号升级（不兼容旧二进制互连）。
+
+### 其他候选
+
 - mux credit 窗口（per-stream 接收窗口 + window_update），消除跨流队头阻塞；
-- mux 帧上限 16KB→64KB（SCTP 上限 65536，RustDesk MAX_FRAGMENT_PAYLOAD=60000 佐证）；
+- mux 帧上限 16KB→64KB（需协议版本协商，否则炸旧接收端）；
+- UDP 会话数纳入面板/控制台统计；
 - 服务端 relay 也注入可选默认 STUN（当前仅客户端内置，服务端需 --ice 显式配置）；
 - `--networks udp4|udp6` 参数（透传 pion SettingEngine）支持纯 v6 强制场景；
 - mipsle/openwrt 目标架构补充；

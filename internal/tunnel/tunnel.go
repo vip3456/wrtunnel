@@ -47,6 +47,7 @@ type Config struct {
 	Password   string               // community password
 	Key        string               // end-to-end key; if empty, Password is used
 	Exposes    []string             // local TCP addresses to expose, e.g. 127.0.0.1:8080
+	ExposesUDP []string             // local UDP addresses to expose, e.g. 127.0.0.1:53
 	ICE        []string             // STUN/TURN servers
 	ForceRelay bool                 // skip P2P and always relay through the server
 	P2PTimeout time.Duration        // wait for direct connectivity before relaying
@@ -77,20 +78,22 @@ type ForwardSpec struct {
 
 // A Tunnel is a client connection to a signaling server.
 type Tunnel struct {
-	cfg      *Config
-	me       string
-	key      []byte
-	api      *webrtc.API
-	services map[uint16]string // service port -> local address
+	cfg         *Config
+	me          string
+	key         []byte
+	api         *webrtc.API
+	services    map[uint16]string // service port -> local address (TCP)
+	servicesUDP map[uint16]string // service port -> local address (UDP)
 
 	wsMu  sync.Mutex
 	ws    *websocket.Conn
 	wsOut chan []byte
 
-	mu           sync.Mutex
-	links        map[string]*link
-	peerServices map[string][]string
-	relayReqAt   map[string]time.Time
+	mu              sync.Mutex
+	links           map[string]*link
+	peerServices    map[string][]string
+	peerServicesUDP map[string][]string
+	relayReqAt      map[string]time.Time
 }
 
 // link is one peer connection (direct or relayed).
@@ -102,6 +105,7 @@ type link struct {
 	mode       string // "p2p" | "relay" | "down"
 	dc         io.ReadWriteCloser
 	mux        *mux.Mux
+	udp        *udpLayer
 	pc         *webrtc.PeerConnection
 	haveRemote bool
 	candidates []webrtc.ICECandidateInit
@@ -113,6 +117,32 @@ type link struct {
 	activatedAt time.Time // when the current data channel came up
 	bytesUp     int64     // atomic: data sent toward the peer
 	bytesDown   int64     // atomic: data received from the peer
+}
+
+// udpLayer returns the link's UDP session layer (nil until the
+// unreliable data channel is up).
+func (l *link) udpLayer() *udpLayer {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.udp
+}
+
+// attachUDP hands the link its unreliable data channel and starts the
+// session dispatcher on it. The UDP channel's open event may fire
+// before the mux channel's (order is not guaranteed), so this must not
+// depend on the link being active.
+func (l *link) attachUDP(dc io.ReadWriteCloser, services func() map[uint16]string) {
+	l.mu.Lock()
+	if l.udp != nil {
+		l.mu.Unlock()
+		_ = dc.Close()
+		return
+	}
+	layer := newUDPLayer(l, dc, services)
+	l.udp = layer
+	l.mu.Unlock()
+	go layer.readLoop()
+	go layer.reaper()
 }
 
 func newLink(peer string, log func(string, ...any)) *link {
@@ -159,14 +189,16 @@ func New(cfg *Config) (*Tunnel, error) {
 	se := webrtc.SettingEngine{}
 	se.DetachDataChannels()
 	t := &Tunnel{
-		cfg:          cfg,
-		me:           wire.RandomID(16),
-		key:          []byte(key),
-		api:          webrtc.NewAPI(webrtc.WithSettingEngine(se)),
-		services:     make(map[uint16]string),
-		links:        make(map[string]*link),
-		peerServices: make(map[string][]string),
-		relayReqAt:   make(map[string]time.Time),
+		cfg:             cfg,
+		me:              wire.RandomID(16),
+		key:             []byte(key),
+		api:             webrtc.NewAPI(webrtc.WithSettingEngine(se)),
+		services:        make(map[uint16]string),
+		servicesUDP:     make(map[uint16]string),
+		links:           make(map[string]*link),
+		peerServices:    make(map[string][]string),
+		peerServicesUDP: make(map[string][]string),
+		relayReqAt:      make(map[string]time.Time),
 	}
 	for _, addr := range cfg.Exposes {
 		_, port, err := net.SplitHostPort(addr)
@@ -182,6 +214,23 @@ func New(cfg *Config) (*Tunnel, error) {
 		}
 		t.services[uint16(p)] = addr
 	}
+	for _, addr := range cfg.ExposesUDP {
+		_, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid udp expose address %q: %w", addr, err)
+		}
+		p, err := strconv.Atoi(port)
+		if err != nil || p < 1 || p > 65535 {
+			return nil, fmt.Errorf("invalid udp expose port in %q", addr)
+		}
+		if _, dup := t.servicesUDP[uint16(p)]; dup {
+			return nil, fmt.Errorf("udp service port %d exposed twice", p)
+		}
+		if _, dup := t.services[uint16(p)]; dup {
+			return nil, fmt.Errorf("service port %d cannot be exposed as both TCP and UDP", p)
+		}
+		t.servicesUDP[uint16(p)] = addr
+	}
 	return t, nil
 }
 
@@ -190,6 +239,13 @@ func (t *Tunnel) PeerServices(peer string) []string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.peerServices[peer]
+}
+
+// UDPPeerServices returns the UDP services advertised by a peer.
+func (t *Tunnel) UDPPeerServices(peer string) []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.peerServicesUDP[peer]
 }
 
 // Me returns the client id assigned by this process.
@@ -269,11 +325,15 @@ func (t *Tunnel) Open(ctx context.Context) error {
 	for _, addr := range t.services {
 		services = append(services, addr)
 	}
+	servicesUDP := make([]string, 0, len(t.servicesUDP))
+	for _, addr := range t.servicesUDP {
+		servicesUDP = append(servicesUDP, addr)
+	}
 
 	delay := reconnectDelay
 	for {
 		started := time.Now()
-		if err := t.runSession(ctx, services); err != nil {
+		if err := t.runSession(ctx, services, servicesUDP); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -309,7 +369,7 @@ func (t *Tunnel) Open(ctx context.Context) error {
 	}
 }
 
-func (t *Tunnel) runSession(ctx context.Context, services []string) error {
+func (t *Tunnel) runSession(ctx context.Context, services, servicesUDP []string) error {
 	u, err := url.Parse(t.cfg.Server)
 	if err != nil {
 		return err
@@ -344,7 +404,7 @@ func (t *Tunnel) runSession(ctx context.Context, services []string) error {
 	}()
 
 	// introduce ourselves
-	hello, _ := json.Marshal(wire.Control{Type: wire.CtrlHello, ID: t.me, Services: services})
+	hello, _ := json.Marshal(wire.Control{Type: wire.CtrlHello, ID: t.me, Services: services, ServicesUDP: servicesUDP})
 	t.sendRaw(hello)
 
 	heartbeat := 10 * time.Second
@@ -459,7 +519,7 @@ func (t *Tunnel) handleMessage(data []byte) {
 			if ctrl.ID == "" || ctrl.ID == t.me {
 				return
 			}
-			t.helloPeer(ctrl.ID, ctrl.Services)
+			t.helloPeer(ctrl.ID, ctrl.Services, ctrl.ServicesUDP)
 		case wire.CtrlRelayReq:
 			// auto-accept bridge requests from other community members
 			t.sendControl(wire.Control{Type: wire.CtrlRelayOk, From: t.me, To: ctrl.From})
@@ -516,16 +576,17 @@ func (t *Tunnel) handleMessage(data []byte) {
 }
 
 // helloPeer is notified that a peer joined (or is already present).
-func (t *Tunnel) helloPeer(peer string, services []string) {
+func (t *Tunnel) helloPeer(peer string, services, servicesUDP []string) {
 	t.mu.Lock()
 	_, known := t.peerServices[peer]
 	t.peerServices[peer] = services
+	t.peerServicesUDP[peer] = servicesUDP
 	_, exists := t.links[peer]
 	t.mu.Unlock()
 	if !known {
-		t.cfg.logf("peer %s joined community (services: %s)", peer, strings.Join(services, ", "))
+		t.cfg.logf("peer %s joined community (services: %s, udp: %s)", peer, strings.Join(services, ", "), strings.Join(servicesUDP, ", "))
 	} else {
-		t.cfg.dbgf("peer %s re-announced (services: %s)", peer, strings.Join(services, ", "))
+		t.cfg.dbgf("peer %s re-announced (services: %s, udp: %s)", peer, strings.Join(services, ", "), strings.Join(servicesUDP, ", "))
 	}
 
 	if exists {
@@ -706,6 +767,26 @@ func (t *Tunnel) startP2P(peer string) {
 	})
 	dc.OnClose(func() { l.noteFailure() })
 
+	// second, unordered+unreliable channel for UDP datagrams
+	unreliable := false
+	noRetransmit := uint16(0)
+	udc, err := pc.CreateDataChannel(udpLabel, &webrtc.DataChannelInit{
+		Ordered:        &unreliable,
+		MaxRetransmits: &noRetransmit,
+	})
+	if err != nil {
+		t.dropLink(peer, err)
+		return
+	}
+	udc.OnOpen(func() {
+		detached, err := udc.Detach()
+		if err != nil {
+			t.cfg.logf("detaching udp channel: %v", err)
+			return
+		}
+		l.attachUDP(detached, t.udpOpenerFor())
+	})
+
 	offer, err := pc.CreateOffer(nil)
 	if err != nil {
 		t.dropLink(peer, err)
@@ -773,6 +854,25 @@ func (t *Tunnel) onOffer(peer string, payload []byte) {
 		}
 	})
 	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
+		if strings.HasPrefix(dc.Label(), udpLabel) {
+			// the UDP channel must be unordered and unreliable (the peer
+			// sets MaxRetransmits to 0); anything else would silently
+			// queue datagrams behind retransmissions
+			if dc.Ordered() || dc.MaxRetransmits() == nil {
+				t.cfg.logf("rejecting data channel %q from %s: udp channel must be unordered+unreliable", dc.Label(), peer)
+				_ = dc.Close()
+				return
+			}
+			dc.OnOpen(func() {
+				detached, err := dc.Detach()
+				if err != nil {
+					t.cfg.logf("detaching udp channel: %v", err)
+					return
+				}
+				l.attachUDP(detached, t.udpOpenerFor())
+			})
+			return
+		}
 		// The mux assumes ordered, reliable delivery; a channel
 		// negotiated with maxRetransmits/maxPacketLifetime would silently
 		// corrupt tunneled TCP streams (same validation RustDesk applies
@@ -923,6 +1023,25 @@ func (t *Tunnel) startRelay(peer string) {
 	})
 	dc.OnClose(func() { l.noteFailure() })
 
+	// second, unordered+unreliable channel for UDP datagrams
+	unreliable := false
+	noRetransmit := uint16(0)
+	udc, err := pc.CreateDataChannel(udpLabel+":"+peer, &webrtc.DataChannelInit{
+		Ordered:        &unreliable,
+		MaxRetransmits: &noRetransmit,
+	})
+	if err != nil {
+		return
+	}
+	udc.OnOpen(func() {
+		detached, err := udc.Detach()
+		if err != nil {
+			t.cfg.logf("detaching udp relay channel: %v", err)
+			return
+		}
+		l.attachUDP(detached, t.udpOpenerFor())
+	})
+
 	offer, err := pc.CreateOffer(nil)
 	if err != nil {
 		return
@@ -994,6 +1113,10 @@ func (l *link) noteFailure() {
 	if l.mux != nil {
 		_ = l.mux.Close()
 	}
+	if l.udp != nil {
+		l.udp.closeAll()
+		l.udp = nil
+	}
 	l.dc = nil
 	l.mux = nil
 	if l.pc != nil {
@@ -1048,6 +1171,12 @@ func (t *Tunnel) removeLink(peer string) {
 func (t *Tunnel) dropLink(peer string, err error) {
 	t.cfg.logf("connection to %s failed: %v", peer, err)
 	t.removeLink(peer)
+}
+
+// udpOpenerFor returns the expose-side UDP service whitelist used by
+// the session layer when an open frame arrives.
+func (t *Tunnel) udpOpenerFor() func() map[uint16]string {
+	return func() map[uint16]string { return t.servicesUDP }
 }
 
 // openerFor builds the mux opener for expose mode: incoming streams dial

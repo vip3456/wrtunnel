@@ -80,12 +80,13 @@ func UnmarshalEnvelope(b []byte) (Envelope, error) {
 
 // Control is a plaintext control frame addressed to the server.
 type Control struct {
-	Type     string   `json:"t"`
-	ID       string   `json:"id,omitempty"`
-	To       string   `json:"to,omitempty"`
-	From     string   `json:"from,omitempty"`
-	Peers    []string `json:"peers,omitempty"`
-	Services []string `json:"services,omitempty"`
+	Type        string   `json:"t"`
+	ID          string   `json:"id,omitempty"`
+	To          string   `json:"to,omitempty"`
+	From        string   `json:"from,omitempty"`
+	Peers       []string `json:"peers,omitempty"`
+	Services    []string `json:"services,omitempty"`
+	ServicesUDP []string `json:"servicesUdp,omitempty"` // ignored by older peers
 }
 
 // IsControl reports whether b looks like a plaintext control frame.

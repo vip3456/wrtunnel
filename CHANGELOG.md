@@ -3,6 +3,42 @@
 所有显著变更记录于此。格式参考 [Keep a Changelog](https://keepachangelog.com/)；
 版本号语义：主版本.功能.修补。架构与完整开发历程见 [DEVELOPMENT.md](DEVELOPMENT.md)。
 
+## [v2.2.0] — 2026-12-10
+
+**主题：参考 rtctunnel 的功能扩展——UDP 转发**
+
+对照精读了 rtctunnel 源码（Ben Johnson 的 WebRTC 隧道 PoC）后采纳其精华并规避其缺陷。
+对比结论与不采纳项见 DEVELOPMENT.md §8.5。
+
+### Added 新增
+
+- **UDP 转发**（借鉴 rtctunnel，实现更正确）：`--expose-udp` / `--forward-udp`
+  （短格式自动发现对端），配置文件 `exposesUdp`/`forwardsUdp`；
+  - 走独立的**非有序、`MaxRetransmits=0` 不可靠 DataChannel**，保留 UDP 低延迟语义
+    （rtctunnel 把 UDP 塞进可靠有序通道，会因重传与队头阻塞破坏 UDP 语义）；
+  - 每条客户端地址一个 NAT 式会话绑定，空闲 60 秒自动回收；单数据报上限 60 KB；
+  - relay 模式同样支持：服务端按通道类型分两套配对表透明桥接；
+  - hello 信令新增 `servicesUdp` 广告字段（JSON 向后兼容，旧对端忽略）；
+- **吞吐基准脚本** `scripts/bench.ps1`（借鉴 rtctunnel 的 CI 吞吐测试）：
+  自包含（HttpListener 流式端点 + curl 计速），P2P/relay 双模式上下行测速。
+
+### Fixed 修复
+
+- **mux 大帧 bug（严重，v1.0.0 起）**：单次写入超过 16KB 帧上限（io.Copy 默认 32KB
+  缓冲必然触发）会让对端 readLoop 报 `ErrFrameTooLarge` 退出，**整条链路立即断流**；
+  此前所有测试响应均小于 16KB 故从未暴露，新加的吞吐基准首跑即复现。
+  修复：按帧载荷上限（16373B）拆帧，新增 1MB 大载荷回归单测；
+- 实施过程中的三处缺陷（开发中自测暴露）：hello 广播丢弃 `servicesUdp` 字段、
+  relay 桥 UDP 配对 key 多前导冒号、UDP 通道先于 mux 通道 open 时被误关。
+
+### 验证
+
+- 新增 7 项测试：UDP 帧编解码、双端会话层闭环、未暴露服务拒绝、pion 协商属性、
+  UDP e2e（P2P + relay）、mux 大载荷拆帧；
+- 进程级冒烟 6/6（TCP 基线、16MB 大流量、UDP P2P、UDP relay、TCP+UDP 混合）；
+- 吞吐基准：P2P 下载 24.6 / 上传 9.7 MB/s，relay 12.5 / 8.0 MB/s（本机回环）；
+- 全量回归 5 测试包全绿，gofmt/vet 干净，11 平台重建。
+
 ## [v2.1.0] — 2026-12-10
 
 **主题：参考 RustDesk WebRTC 实现的可靠性加固**

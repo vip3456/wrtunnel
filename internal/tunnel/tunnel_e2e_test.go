@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -105,6 +107,37 @@ func startVisitor(t *testing.T, server, community, password string, forceRelay b
 	go func() { _ = tr.Open(ctx) }()
 	t.Cleanup(cancel)
 	return tr
+}
+
+// startTunnelUDP is startTunnel with a UDP exposé instead of TCP.
+func startTunnelUDP(t *testing.T, server, community, password, exposeAddr string, forceRelay bool) (*tunnel.Tunnel, context.CancelFunc) {
+	t.Helper()
+	cfg := &tunnel.Config{
+		Server:     server,
+		Community:  community,
+		Password:   password,
+		ExposesUDP: []string{exposeAddr},
+		ForceRelay: forceRelay,
+		P2PTimeout: 5 * time.Second,
+		RelayWait:  20 * time.Second,
+		ICE:        []string{"none"}, // hermetic: never contact public STUN servers
+		Logf:       func(f string, args ...any) { fmt.Printf("    "+f+"\n", args...) },
+	}
+	tr, err := tunnel.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { _ = tr.Open(ctx) }()
+	t.Cleanup(cancel)
+	return tr, cancel
+}
+
+// startVisitorUDP is startVisitor with the UDP ICE hermetic setting
+// (identical config; kept for symmetry with startTunnelUDP).
+func startVisitorUDP(t *testing.T, server, community, password string, forceRelay bool) *tunnel.Tunnel {
+	t.Helper()
+	return startVisitor(t, server, community, password, forceRelay)
 }
 
 func TestEndToEnd(t *testing.T) {
@@ -223,4 +256,95 @@ func TestForwardAutoPeer(t *testing.T) {
 		time.Sleep(200 * time.Millisecond)
 	}
 	t.Fatalf("auto-peer forward never succeeded (peer was %s)", expose.Me())
+}
+
+// startUDPEcho starts a UDP echo service and returns its address.
+func startUDPEcho(t *testing.T) string {
+	t.Helper()
+	ln, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, from, err := ln.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			_, _ = ln.WriteToUDP(buf[:n], from)
+		}
+	}()
+	return ln.LocalAddr().String()
+}
+
+// TestEndToEndUDP verifies UDP forwarding over both P2P and relay
+// links: a datagram sent to the local forward socket must come back
+// echoed through the tunnel.
+func TestEndToEndUDP(t *testing.T) {
+	if os.Getenv("WRT_TEST_DEBUG") != "" {
+		slog.SetLogLoggerLevel(slog.LevelDebug)
+	}
+	for _, forceRelay := range []bool{false, true} {
+		t.Run(map[bool]string{false: "p2p", true: "relay"}[forceRelay], func(t *testing.T) {
+			serverURL := startSignaling(t)
+			echoAddr := startUDPEcho(t)
+			_, port, _ := net.SplitHostPort(echoAddr)
+			service, err := strconv.Atoi(port)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			expose, _ := startTunnelUDP(t, serverURL, "e2e", "pw", echoAddr, forceRelay)
+
+			visitor := startVisitorUDP(t, serverURL, "e2e", "pw", forceRelay)
+
+			// wait for the visitor to learn about the exposé peer
+			deadline := time.Now().Add(20 * time.Second)
+			for time.Now().Before(deadline) {
+				if len(visitor.UDPPeerServices(expose.Me())) > 0 {
+					break
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			if len(visitor.UDPPeerServices(expose.Me())) == 0 {
+				t.Fatal("visitor never learned about the exposé peer")
+			}
+
+			fwdPort := 19711
+			if forceRelay {
+				fwdPort = 19712
+			}
+			go func() {
+				_ = visitor.ServeUDPForward(context.Background(), tunnel.ForwardSpec{
+					Listen:  fmt.Sprintf("127.0.0.1:%d", fwdPort),
+					Peer:    "auto",
+					Service: uint16(service),
+				})
+			}()
+
+			client, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: fwdPort})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+
+			send := []byte("ping-udp-e2e")
+			deadline = time.Now().Add(20 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, err := client.Write(send); err != nil {
+					t.Fatal(err)
+				}
+				_ = client.SetReadDeadline(time.Now().Add(3 * time.Second))
+				buf := make([]byte, 128)
+				n, err := client.Read(buf)
+				if err == nil && string(buf[:n]) == string(send) {
+					t.Log("udp roundtrip OK")
+					return
+				}
+			}
+			t.Fatalf("udp forward never succeeded (peer was %s)", expose.Me())
+		})
+	}
 }

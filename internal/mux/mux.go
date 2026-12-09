@@ -28,8 +28,9 @@ const (
 	FrameOpen   = 1
 	FrameData   = 2
 	FrameClose  = 3
-	frameHeader = 11    // 4 len + 1 type + 4 stream + 2 service
-	maxFrame    = 16384 // stay within a single SCTP message
+	frameHeader = 11                     // 4 len + 1 type + 4 stream + 2 service
+	maxFrame    = 16384                  // stay within a single SCTP message
+	maxPayload  = maxFrame - frameHeader // largest payload per data frame
 )
 
 var (
@@ -340,15 +341,29 @@ func (s *stream) reader() {
 // the mux lock while writing: frame emission is serialized only by the
 // write mutex, so a slow stream cannot stall the others (no head-of-line
 // blocking on the mux level).
+//
+// Payloads larger than one frame are split: the peer's read loop reads
+// into a maxFrame-sized buffer, and an oversized single frame would
+// abort it (io.ErrShortBuffer), killing the whole data channel. Callers
+// like io.Copy hand us 32 KiB buffers, which exceeded the 16 KiB frame
+// limit — any transfer larger than one frame used to break the link.
 func (s *stream) Write(p []byte) (int, error) {
 	if s.mux.isClosed() {
 		return 0, net.ErrClosed
 	}
-	err := s.mux.writeFrameUnsafe(Frame{Type: FrameData, Stream: s.id, Payload: p})
-	if err != nil {
-		return 0, err
+	total := 0
+	for len(p) > 0 {
+		n := len(p)
+		if n > maxPayload {
+			n = maxPayload
+		}
+		if err := s.mux.writeFrameUnsafe(Frame{Type: FrameData, Stream: s.id, Payload: p[:n]}); err != nil {
+			return total, err
+		}
+		total += n
+		p = p[n:]
 	}
-	return len(p), nil
+	return total, nil
 }
 
 // Read reads data arriving from the remote side. Buffered payloads are

@@ -1,4 +1,4 @@
-# wrtunnel v2.1.0
+# wrtunnel v2.2.0
 
 基于 WebRTC 的内网穿透 / 端口转发工具。无需组网、无需公网 IP：内网机器主动连出到一台可访问的
 信令服务器加入受密码保护的「社区」，社区成员之间优先 **P2P 直连**（ICE 打洞，数据端到端加密），
@@ -86,7 +86,9 @@ wrtunnel tcp --server ws://服务器IP:8898/ws --community myhome --password sec
 | `--config` | 客户端配置 JSON 文件，预置 server/community/password/exposes/forwards 等 |
 | `--server` / `--community` / `--password` | 信令地址与社区凭据（可用环境变量 `WRTUNNEL_SERVER` / `WRTUNNEL_COMMUNITY` / `WRTUNNEL_PASSWORD` 预置） |
 | `--expose` | client 专用，暴露的本地 TCP 地址，可重复 |
-| `--forward` | tcp 专用，短格式 `本地端口:服务端口`（自动发现对端）或完整格式 `本地地址:对端ID:服务端口`，可重复 |
+| `--expose-udp` | client 专用，暴露的本地 **UDP** 地址（v2.2.0 起），可重复，如 `127.0.0.1:53` |
+| `--forward` | tcp 专用，TCP 短格式 `本地端口:服务端口`（自动发现对端）或完整格式 `本地地址:对端ID:服务端口`，可重复 |
+| `--forward-udp` | tcp 专用，**UDP** 转发（v2.2.0 起），格式同上，可重复，如 `5353:53` |
 | `--key` | 端到端加密密钥（默认取社区密码） |
 | `--force-relay` | 跳过 P2P，强制走中继 |
 | `--ice` | STUN/TURN 服务器，可重复；**空 = 自动使用内置公共 STUN 列表（v2.1.0 起）**，`none` = 彻底关闭（仅环回/直连场景） |
@@ -104,7 +106,9 @@ wrtunnel tcp --server ws://服务器IP:8898/ws --community myhome --password sec
   "community": "home",
   "password": "secret",
   "exposes": ["127.0.0.1:8080"],
+  "exposesUdp": ["127.0.0.1:53"],
   "forwards": ["9000:8080"],
+  "forwardsUdp": ["5353:53"],
   "ice": ["stun:stun.l.google.com:19302"],
   "forceRelay": false
 }
@@ -116,6 +120,35 @@ wrtunnel tcp --server ws://服务器IP:8898/ws --community myhome --password sec
 wrtunnel client --config myhome.json      # 内网机器
 wrtunnel tcp --config myhome.json         # 内网机器（文件里带 exposes）
 ```
+
+## UDP 转发（v2.2.0+）
+
+除 TCP 外，wrtunnel 支持转发 UDP 服务（DNS、游戏、WireGuard 等）：
+
+```bash
+# 内网机器：暴露本机 UDP 服务
+wrtunnel client ... --expose-udp 127.0.0.1:53
+
+# 访问端：本地 5353 → 对端 UDP 53（短格式自动发现对端）
+wrtunnel tcp ... --forward-udp 5353:53
+```
+
+实现要点：UDP 走与 TCP 多路复用通道并行的**独立非有序、不可靠 DataChannel**
+（`MaxRetransmits=0`），保留 UDP 低延迟语义，不会因丢包重传阻塞；
+同一链路的 TCP 与 UDP 通道独立工作、互不影响。每条客户端地址一个 NAT 式会话绑定，
+空闲 60 秒自动回收；单个数据报上限 60 KB。relay 模式下 UDP 数据同样经服务端
+桥接（两条不可靠通道直通桥接，服务端不缓存）。
+
+## 吞吐基准（scripts/bench.ps1）
+
+Windows 环境可运行内置基准脚本测量 P2P / relay 两种模式的上下行吞吐（自包含，
+无需外部工具）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\bench.ps1 -SizeMB 64 -Mode both
+```
+
+用于版本间的性能回归对比；实际跨网吞吐取决于两端带宽与 RTT。
 
 ## 客户端面板（v1.3.0+）
 

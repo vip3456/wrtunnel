@@ -34,7 +34,8 @@ import (
 
 const (
 	relayLabelPrefix = "relay:"
-	maxReadMessage   = 2 << 20 // 2 MiB
+	udpChanPrefix    = "wrtunnel-udp" // must match tunnel.udpLabel
+	maxReadMessage   = 2 << 20        // 2 MiB
 
 	// Relay resource caps, in the spirit of RustDesk's AnswererSlot (16)
 	// and PunchPool (32): a malicious or misbehaving community member
@@ -110,13 +111,14 @@ type relaySignal struct {
 }
 
 type clientConn struct {
-	id        string
-	community string
-	ws        *websocket.Conn
-	out       chan []byte
-	closeCh   chan struct{}
-	services  []string
-	since     time.Time
+	id          string
+	community   string
+	ws          *websocket.Conn
+	out         chan []byte
+	closeCh     chan struct{}
+	services    []string
+	servicesUDP []string
+	since       time.Time
 }
 
 type relayLink struct {
@@ -151,8 +153,10 @@ type Server struct {
 	conns       map[string]map[string]*clientConn // community -> clientID -> conn
 	relays      map[string]*relayClient           // clientID -> relay state
 	expect      map[string]map[string]time.Time   // community -> "a|b" -> deadline
-	bridges     map[string]*bridge                // "a|b" -> bridge
-	parked      map[string]io.ReadWriteCloser     // "a|b" -> channel awaiting its peer
+	bridges     map[string]*bridge                // "a|b" -> TCP (mux) bridge
+	bridgesUDP  map[string]*bridge                // "a|b" -> UDP (unreliable) bridge
+	parked      map[string]io.ReadWriteCloser     // "a|b" -> TCP channel awaiting its peer
+	parkedUDP   map[string]io.ReadWriteCloser     // "a|b" -> UDP channel awaiting its peer
 
 	eventsMu  sync.Mutex
 	events    []console.Event
@@ -179,7 +183,9 @@ func New(cfg Config, version string) *Server {
 		relays:      make(map[string]*relayClient),
 		expect:      make(map[string]map[string]time.Time),
 		bridges:     make(map[string]*bridge),
+		bridgesUDP:  make(map[string]*bridge),
 		parked:      make(map[string]io.ReadWriteCloser),
+		parkedUDP:   make(map[string]io.ReadWriteCloser),
 		eventSubs:   make(map[chan console.Event]struct{}),
 	}
 	for i := range cfg.Communities {
@@ -470,12 +476,13 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	members := s.communityMembersLocked(community)
 	s.conns[community][cc.id] = cc
 	cc.services = ctrl.Services
+	cc.servicesUDP = ctrl.ServicesUDP
 	s.mu.Unlock()
 
 	// introduce the newcomer to every existing member
 	for _, id := range members {
 		if m := s.memberConn(community, id); m != nil {
-			msg, _ := json.Marshal(wire.Control{Type: wire.CtrlHello, ID: id, Services: m.services})
+			msg, _ := json.Marshal(wire.Control{Type: wire.CtrlHello, ID: id, Services: m.services, ServicesUDP: m.servicesUDP})
 			select {
 			case cc.out <- msg:
 			default:
@@ -485,7 +492,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// introduce the newcomer to everyone else
-	helloMsg, _ := json.Marshal(wire.Control{Type: wire.CtrlHello, ID: cc.id, Services: cc.services})
+	helloMsg, _ := json.Marshal(wire.Control{Type: wire.CtrlHello, ID: cc.id, Services: cc.services, ServicesUDP: cc.servicesUDP})
 	s.broadcastExcept(community, cc.id, helloMsg)
 
 	s.logEvent("client-joined", community, cc.id)
@@ -627,6 +634,7 @@ func (s *Server) handleClientMessage(cc *clientConn, data []byte) {
 		case wire.CtrlHello:
 			s.mu.Lock()
 			cc.services = ctrl.Services
+			cc.servicesUDP = ctrl.ServicesUDP
 			s.mu.Unlock()
 		case wire.CtrlRelayReq:
 			s.handleRelayRequest(cc, ctrl.To)
@@ -765,11 +773,23 @@ func (s *Server) handleRelayOk(cc *clientConn, ctrl wire.Control) {
 			b:     cc.id,
 			since: time.Now(),
 		}
+		// the UDP (unreliable) channel of the same link pairs against
+		// the same key; its channels arrive independently
+		s.bridgesUDP[key] = &bridge{
+			a:     other,
+			b:     cc.id,
+			since: time.Now(),
+		}
 		// adopt a channel that may have arrived before the bridge existed
 		if dc, ok := s.parked[key]; ok {
 			b := s.bridges[key]
 			b.da = dc
 			delete(s.parked, key)
+		}
+		if dc, ok := s.parkedUDP[key]; ok {
+			b := s.bridgesUDP[key]
+			b.da = dc
+			delete(s.parkedUDP, key)
 		}
 	}
 	target := s.conns[cc.community][other]
@@ -952,11 +972,21 @@ func (s *Server) newRelayPeerConnection(cc *clientConn) (*webrtc.PeerConnection,
 		}
 	})
 	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
-		// mux bridging assumes ordered, reliable delivery
-		if !dc.Ordered() || dc.MaxPacketLifeTime() != nil || dc.MaxRetransmits() != nil {
-			s.logDebug("relay: rejecting data channel %q from %s: bridging requires ordered+reliable delivery", dc.Label(), cc.id)
-			_ = dc.Close()
-			return
+		s.logDebug("relay: data channel %q from %s", dc.Label(), cc.id)
+		if strings.HasPrefix(dc.Label(), udpChanPrefix) {
+			// the UDP bridge channel must be unordered and unreliable
+			if dc.Ordered() || dc.MaxRetransmits() == nil {
+				s.logDebug("relay: rejecting data channel %q from %s: udp channel must be unordered+unreliable", dc.Label(), cc.id)
+				_ = dc.Close()
+				return
+			}
+		} else {
+			// mux bridging assumes ordered, reliable delivery
+			if !dc.Ordered() || dc.MaxPacketLifeTime() != nil || dc.MaxRetransmits() != nil {
+				s.logDebug("relay: rejecting data channel %q from %s: bridging requires ordered+reliable delivery", dc.Label(), cc.id)
+				_ = dc.Close()
+				return
+			}
 		}
 		go func() {
 			open := make(chan struct{})
@@ -964,6 +994,7 @@ func (s *Server) newRelayPeerConnection(cc *clientConn) (*webrtc.PeerConnection,
 			select {
 			case <-open:
 			case <-time.After(10 * time.Second):
+				s.logError("relay: data channel %q from %s never opened", dc.Label(), cc.id)
 				return
 			}
 			s.onRelayChannelOpen(cc, dc)
@@ -1003,19 +1034,26 @@ func (s *Server) dropRelayLink(clientID, peer string) {
 		rc.mu.Unlock()
 	}
 	key := bridgeKey(clientID, peer)
-	if _, ok := s.bridges[key]; ok {
-		s.closeBridgeLocked(key)
-	}
+	s.closeBridgeLocked(key)
 	delete(s.parked, key)
+	delete(s.parkedUDP, key)
 }
 
 // onRelayChannelOpen pairs an opened relay data channel with its peer.
+// Both the TCP (mux) and the UDP (unreliable) channel of a link are
+// paired independently, by channel label.
 func (s *Server) onRelayChannelOpen(cc *clientConn, dc *webrtc.DataChannel) {
-	label := dc.Label()
-	if !strings.HasPrefix(label, relayLabelPrefix) {
+	s.logDebug("relay: channel open %q from %s", dc.Label(), cc.id)
+	var prefix string
+	if strings.HasPrefix(dc.Label(), udpChanPrefix) {
+		prefix = udpChanPrefix
+	} else if strings.HasPrefix(dc.Label(), relayLabelPrefix) {
+		prefix = relayLabelPrefix
+	} else {
 		return
 	}
-	peer := strings.TrimPrefix(label, relayLabelPrefix)
+	peer := strings.TrimPrefix(dc.Label(), prefix)
+	peer = strings.TrimPrefix(peer, ":") // udp labels carry a separator
 	if peer == "" {
 		return
 	}
@@ -1028,16 +1066,24 @@ func (s *Server) onRelayChannelOpen(cc *clientConn, dc *webrtc.DataChannel) {
 
 	s.mu.Lock()
 	key := bridgeKey(cc.id, peer)
-	b, ok := s.bridges[key]
+	var bridges map[string]*bridge
+	var parked map[string]io.ReadWriteCloser
+	if prefix == udpChanPrefix {
+		bridges, parked = s.bridgesUDP, s.parkedUDP
+	} else {
+		bridges, parked = s.bridges, s.parked
+	}
+	b, ok := bridges[key]
+	s.logDebug("relay: pairing %s channel for %s (key=%s, bridge exists=%v)", map[bool]string{true: "udp", false: "tcp"}[prefix == udpChanPrefix], cc.id, key, ok)
 	if !ok {
 		// park until the other side arrives (or the expectation expires)
-		if len(s.parked) >= maxGlobalRelayBridges {
+		if len(parked) >= maxGlobalRelayBridges {
 			s.mu.Unlock()
 			_ = detached.Close()
 			s.logError("relay: parked-channel limit (%d) reached; dropping stray channel from %s", maxGlobalRelayBridges, cc.id)
 			return
 		}
-		s.parked[key] = detached
+		parked[key] = detached
 		s.mu.Unlock()
 		return
 	}
@@ -1046,21 +1092,30 @@ func (s *Server) onRelayChannelOpen(cc *clientConn, dc *webrtc.DataChannel) {
 	} else {
 		b.db = detached
 	}
+	s.logDebug("relay: paired %s channel %q from %s (da=%v db=%v)", map[bool]string{true: "udp", false: "tcp"}[prefix == udpChanPrefix], dc.Label(), cc.id, b.da != nil, b.db != nil)
 	s.mu.Unlock()
 
 	if b.da != nil && b.db != nil {
-		s.startBridge(key)
+		s.startBridge(key, prefix == udpChanPrefix)
 	}
 }
 
-func (s *Server) startBridge(key string) {
+func (s *Server) startBridge(key string, isUDP bool) {
 	s.mu.Lock()
-	b, ok := s.bridges[key]
+	bridges := s.bridges
+	if isUDP {
+		bridges = s.bridgesUDP
+	}
+	b, ok := bridges[key]
 	s.mu.Unlock()
 	if !ok || b.da == nil || b.db == nil {
 		return
 	}
-	s.logEvent("bridge-started", "", fmt.Sprintf("%s <-> %s", b.a, b.b))
+	kind := "tcp"
+	if isUDP {
+		kind = "udp"
+	}
+	s.logEvent("bridge-started", "", fmt.Sprintf("%s <-> %s (%s)", b.a, b.b, kind))
 	s.publish(console.Event{Time: time.Now(), Kind: "bridge-started", A: b.a, B: b.b})
 	done := make(chan struct{}, 2)
 	go func() {
@@ -1086,21 +1141,24 @@ func (s *Server) startBridge(key string) {
 }
 
 func (s *Server) closeBridgeLocked(key string) {
-	b, ok := s.bridges[key]
-	if !ok {
-		return
+	for _, m := range []map[string]*bridge{s.bridges, s.bridgesUDP} {
+		b, ok := m[key]
+		if !ok {
+			continue
+		}
+		if b.closed.Swap(true) {
+			continue
+		}
+		delete(m, key)
+		if b.da != nil {
+			_ = b.da.Close()
+		}
+		if b.db != nil {
+			_ = b.db.Close()
+		}
 	}
-	if b.closed.Swap(true) {
-		return
-	}
-	delete(s.bridges, key)
 	delete(s.parked, key)
-	if b.da != nil {
-		_ = b.da.Close()
-	}
-	if b.db != nil {
-		_ = b.db.Close()
-	}
+	delete(s.parkedUDP, key)
 }
 
 // janitor expires stale relay expectations.
