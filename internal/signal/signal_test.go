@@ -2,6 +2,7 @@ package signal
 
 import (
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -258,8 +259,7 @@ func TestConfigAPI(t *testing.T) {
 	}
 }
 
-func TestRelayUDPPortBinding(t *testing.T) {
-	// pick a free UDP port first
+func TestRelayUDPPortBinding(t *testing.T) { // pick a free UDP port first
 	probe, err := net.ListenUDP("udp4", &net.UDPAddr{})
 	if err != nil {
 		t.Fatal(err)
@@ -288,4 +288,82 @@ func TestRelayUDPPortBinding(t *testing.T) {
 	}
 
 	srv.Close()
+}
+
+// readMsgContaining reads from conn until a message containing needle
+// arrives (hello storms and other control traffic are skipped).
+func readMsgContaining(t *testing.T, conn *websocket.Conn, needle string, timeout time.Duration) []byte {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(timeout))
+	for {
+		_, data, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("waiting for %q: %v", needle, err)
+		}
+		if strings.Contains(string(data), needle) {
+			return data
+		}
+	}
+}
+
+// TestRelayPerClientLinkLimit verifies that a client cannot open an
+// unbounded number of relay peer connections: once the per-client cap
+// is reached, further bridge offers are refused outright.
+func TestRelayPerClientLinkLimit(t *testing.T) {
+	srv, hs := newTestServer(t)
+	createCommunity(t, hs, "home", "pw")
+	a := dialWS(t, hs, "home", "pw", "attacker")
+
+	// prefill the attacker's relay state up to the cap
+	rc := srv.relayFor(&clientConn{id: "attacker", community: "home"})
+	for i := 0; i < maxRelayLinksPerClient; i++ {
+		rc.mu.Lock()
+		rc.links[fmt.Sprintf("peer%d", i)] = &relayLink{}
+		rc.mu.Unlock()
+	}
+
+	// one more relay offer must be refused without creating a link
+	sig := relaySignal{Type: wire.TypeOffer, From: "attacker", To: "server", Peer: "victim", Payload: []byte("garbage")}
+	b, _ := json.Marshal(sig)
+	if err := a.WriteMessage(websocket.TextMessage, b); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond) // let the server process it
+	rc.mu.Lock()
+	n := len(rc.links)
+	rc.mu.Unlock()
+	if n != maxRelayLinksPerClient {
+		t.Fatalf("per-client link limit bypassed: %d links", n)
+	}
+}
+
+// TestRelayGlobalBridgeLimit verifies that once the server-wide bridge
+// cap is reached, new bridge approvals are refused and both sides get a
+// prompt relay-fail.
+func TestRelayGlobalBridgeLimit(t *testing.T) {
+	srv, hs := newTestServer(t)
+	createCommunity(t, hs, "home", "pw")
+	a := dialWS(t, hs, "home", "pw", "attacker")
+	v := dialWS(t, hs, "home", "pw", "victim")
+
+	srv.mu.Lock()
+	for i := 0; i < maxGlobalRelayBridges; i++ {
+		ka, kb := fmt.Sprintf("x%d", i), fmt.Sprintf("y%d", i)
+		srv.bridges[bridgeKey(ka, kb)] = &bridge{a: ka, b: kb}
+	}
+	srv.mu.Unlock()
+
+	// victim approves a bridge request from attacker -> refused
+	okMsg, _ := json.Marshal(wire.Control{Type: wire.CtrlRelayOk, From: "victim", To: "attacker"})
+	if err := v.WriteMessage(websocket.TextMessage, okMsg); err != nil {
+		t.Fatal(err)
+	}
+	readMsgContaining(t, a, "relay-fail", 3*time.Second)
+	readMsgContaining(t, v, "relay-fail", 3*time.Second)
+
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	if len(srv.bridges) != maxGlobalRelayBridges {
+		t.Fatalf("global bridge limit bypassed: %d bridges", len(srv.bridges))
+	}
 }

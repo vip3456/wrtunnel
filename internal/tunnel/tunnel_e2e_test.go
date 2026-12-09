@@ -72,6 +72,7 @@ func startTunnel(t *testing.T, server, community, password, exposeAddr string, f
 		ForceRelay: forceRelay,
 		P2PTimeout: 5 * time.Second,
 		RelayWait:  20 * time.Second,
+		ICE:        []string{"none"}, // hermetic: never contact public STUN servers
 		Logf:       func(f string, args ...any) { fmt.Printf("    "+f+"\n", args...) },
 	}
 	tr, err := tunnel.New(cfg)
@@ -93,6 +94,7 @@ func startVisitor(t *testing.T, server, community, password string, forceRelay b
 		ForceRelay: forceRelay,
 		P2PTimeout: 5 * time.Second,
 		RelayWait:  20 * time.Second,
+		ICE:        []string{"none"}, // hermetic: never contact public STUN servers
 		Logf:       func(f string, args ...any) { fmt.Printf("    "+f+"\n", args...) },
 	}
 	tr, err := tunnel.New(cfg)
@@ -172,6 +174,7 @@ func TestForwardAutoPeer(t *testing.T) {
 		Password:   "pw",
 		RelayWait:  20 * time.Second,
 		P2PTimeout: 5 * time.Second,
+		ICE:        []string{"none"}, // hermetic: never contact public STUN servers
 		Logf:       func(f string, args ...any) { fmt.Printf("    "+f+"\n", args...) },
 	})
 	if err != nil {

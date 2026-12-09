@@ -35,6 +35,13 @@ import (
 const (
 	relayLabelPrefix = "relay:"
 	maxReadMessage   = 2 << 20 // 2 MiB
+
+	// Relay resource caps, in the spirit of RustDesk's AnswererSlot (16)
+	// and PunchPool (32): a malicious or misbehaving community member
+	// must not be able to exhaust server memory by flooding relay
+	// requests or opening stray data channels.
+	maxRelayLinksPerClient = 16  // concurrent relay peer connections per client
+	maxGlobalRelayBridges  = 128 // concurrent relay bridges server-wide
 )
 
 var upgrader = websocket.Upgrader{
@@ -736,6 +743,23 @@ func (s *Server) handleRelayOk(cc *clientConn, ctrl wire.Control) {
 	delete(s.expect[cc.community], key)
 	// create the bridge entry if this is the approving side
 	if _, ok := s.bridges[key]; !ok {
+		if len(s.bridges) >= maxGlobalRelayBridges {
+			target := s.conns[cc.community][other]
+			s.mu.Unlock()
+			s.logError("relay: global bridge limit (%d) reached; refusing bridge %s", maxGlobalRelayBridges, key)
+			// fail both sides promptly so they can retry later
+			if target != nil {
+				select {
+				case target.out <- []byte(`{"t":"relay-fail"}`):
+				default:
+				}
+			}
+			select {
+			case cc.out <- []byte(`{"t":"relay-fail"}`):
+			default:
+			}
+			return
+		}
 		s.bridges[key] = &bridge{
 			a:     other,
 			b:     cc.id,
@@ -792,6 +816,13 @@ func (s *Server) relayAnswer(cc *clientConn, sig relaySignal) {
 	rc := s.relayFor(cc)
 	link := s.relayLink(rc, peer)
 	if link == nil {
+		rc.mu.Lock()
+		full := len(rc.links) >= maxRelayLinksPerClient
+		rc.mu.Unlock()
+		if full {
+			s.logError("relay: %s exceeded the per-client link limit (%d); refusing bridge for peer %s", cc.id, maxRelayLinksPerClient, peer)
+			return
+		}
 		pc, err := s.newRelayPeerConnection(cc)
 		if err != nil {
 			s.logError("relay: creating pc for %s: %v", cc.id, err)
@@ -909,13 +940,24 @@ func (s *Server) newRelayPeerConnection(cc *clientConn) (*webrtc.PeerConnection,
 		}
 	})
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
-		if state == webrtc.PeerConnectionStateFailed ||
-			state == webrtc.PeerConnectionStateClosed ||
-			state == webrtc.PeerConnectionStateDisconnected {
+		// Disconnected is transient (consent renewal, Wi-Fi roaming);
+		// dropping the link there would churn healthy bridges. Only
+		// Failed/Closed are terminal.
+		switch state {
+		case webrtc.PeerConnectionStateFailed,
+			webrtc.PeerConnectionStateClosed:
 			s.removeRelayLink(cc.id)
+		case webrtc.PeerConnectionStateDisconnected:
+			s.logDebug("relay: pc for %s disconnected (transient); keeping link", cc.id)
 		}
 	})
 	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
+		// mux bridging assumes ordered, reliable delivery
+		if !dc.Ordered() || dc.MaxPacketLifeTime() != nil || dc.MaxRetransmits() != nil {
+			s.logDebug("relay: rejecting data channel %q from %s: bridging requires ordered+reliable delivery", dc.Label(), cc.id)
+			_ = dc.Close()
+			return
+		}
 		go func() {
 			open := make(chan struct{})
 			dc.OnOpen(func() { close(open) })
@@ -989,6 +1031,12 @@ func (s *Server) onRelayChannelOpen(cc *clientConn, dc *webrtc.DataChannel) {
 	b, ok := s.bridges[key]
 	if !ok {
 		// park until the other side arrives (or the expectation expires)
+		if len(s.parked) >= maxGlobalRelayBridges {
+			s.mu.Unlock()
+			_ = detached.Close()
+			s.logError("relay: parked-channel limit (%d) reached; dropping stray channel from %s", maxGlobalRelayBridges, cc.id)
+			return
+		}
 		s.parked[key] = detached
 		s.mu.Unlock()
 		return

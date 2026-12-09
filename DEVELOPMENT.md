@@ -1,6 +1,6 @@
 # wrtunnel 开发全过程记录
 
-> 本文记录 wrtunnel 从立项到 v2.0.1 的完整开发历程：需求来源、架构决策、每个版本做了什么、
+> 本文记录 wrtunnel 从立项到 v2.1.0 的完整开发历程：需求来源、架构决策、每个版本做了什么、
 > 发现并修复的关键 bug、测试方法论与已知限制。作为项目的技术档案与后续迭代的上下文。
 
 ## 0. 项目概况
@@ -9,7 +9,7 @@
 | --- | --- |
 | 产品 | wrtunnel —— 基于 WebRTC 的内网穿透 / 端口转发工具 |
 | 语言 | Go（单二进制，CGO 关闭，纯静态编译） |
-| 版本 | v2.0.1（本档记录终点） |
+| 版本 | v2.1.0（本档记录终点） |
 | 依赖 | gorilla/websocket、pion/webrtc/v3 及其传递依赖 |
 | 参考 | [pojntfx/weron](https://github.com/pojntfx/weron)（架构启发，代码为自研实现） |
 | 核心特性 | 免组网（双方主动连出到信令服务器）、P2P 优先 + relay 兜底、
@@ -199,17 +199,50 @@ usage() 与错误提示文案同步 v2 语义。
 
 **本档记录时的状态**：vet/gofmt 干净，全部测试通过，11 平台二进制 + SHA256SUMS。
 
-## 8. 已知限制与未验证项（如实声明）
+## 8. v2.1.0 —— 精读 RustDesk WebRTC 代码后的借鉴改造
 
-- **race detector 未运行**：本机（云电脑）无 C 工具链，并发正确性靠人工两遍审查 + 行为测试保障；
+**需求背景**：要求参考 RustDesk 的 WebRTC 相关实现（hbb_common/src/webrtc.rs、
+rendezvous_mediator.rs、port_forward_mux.rs），对比找出可借鉴之处并按优先级实施。
+
+### 采纳项与实施
+
+| # | 问题 | 借鉴点 | 实施 |
+| --- | --- | --- | --- |
+| 1 | mux 慢消费者丢帧：`handle()` 对满队列直接丢弃，上游 io.Copy 无感知 → **静默数据损坏** | RustDesk port_forward_mux 不丢弃载荷 | 改为阻塞投递（背压代替丢帧）；投递移出全局锁外防止与 stream.Read 死锁；消费者死亡/流关闭通过 s.done 解除阻塞；代价是跨流队头阻塞（背压而非丢数据）。**顺带发现并修复更严重的历史别名 bug：ReadFrame 返回的 Payload 直接引用 readLoop 复用缓冲区，入队后被下一帧覆盖**——新增序列完整性测试暴露，投递前复制修复 |
+| 2 | 客户端三处 `OnConnectionStateChange` 把 Disconnected 也触发拆链重试 | RustDesk 明确 Disconnected 是瞬态（ICE consent 短暂中断，Wi-Fi 漫游等） | 仅 Failed/Closed 拆链；Disconnected 只记 DEBUG。同步修正服务端 relay PC 状态处理 |
+| 3 | relay 请求无限制：恶意社区成员可刷桥接耗尽服务端内存 | RustDesk AnswererSlot(16)/PunchPool(32) 槽位模式 | 每客户端并发 relay 链路上限 16、全局桥接上限 128、parked 通道上限 128；超限拒绳并向两端发 relay-fail。新增两个单测直接操纵服务端状态验证拒绝路径 |
+| 4 | 远端 DataChannel 来者不拒：mux 依赖有序可靠传输，非 ordered/带重传上限的通道会静默损坏流 | RustDesk 三行模式校验 | 客户端 onOffer 与服务端 OnDataChannel 均校验 `Ordered()` 且无 `MaxRetransmits/MaxPacketLifeTime`，不合格直接 Close 并告警 |
+| 5 | 默认零 STUN：不配 `--ice` 则无 srflx 候选，P2P 必然失败只能 relay；非法 `--ice` 值被静默忽略 | RustDesk 内置 4 个 STUN（含 443/UDP 的 nextcloud） | 客户端内置默认 STUN 列表（cloudflare/google/antisip/nextcloud:443），`--ice none` 显式关闭；malformed 条目输出告警。e2e 测试改用 `--ice none` 保持密闭性 |
+
+**不照搬项**（分析后放弃）：SCTP 关闭拥塞控制（wrtunnel 转发通用 TCP 流，无应用层重传，保留默认 CC 是正确的）；
+KCP 多传输竞争（无对应需求）；webrtc-rs 特有 bug 规避（pion 无对应问题）；RustDesk 完整 credit 窗口机制
+（wrtunnel 保留阻塞背压，内存开销更低，机制升级留作候选）。
+
+### 验证
+
+- mux 包新增 3 项测试：慢消费者不丢帧（300 块×200B，旧实现必丢）、序列完整性（逐块顺序校验）、
+  关闭前冲刷（close 帧后缓冲数据必须可读完再 EOF）；
+- signal 包新增 2 项限流测试（每客户端链路上限、全局桥接上限）；
+- tunnel 包新增 3 项 iceServers 测试（默认注入、none 关闭、malformed 告警）；
+- 全量回归：gofmt/vet 干净，5 个测试包全绿；11 平台重建（v2.1.0）；
+- 进程级冒烟 9 项全过：默认 STUN 下 P2P 打通且日志可见 srflx 候选（真实公网反射地址）、
+  强制 relay、`--ice none` 环回 P2P、非法 `--ice` 告警、默认运行无告警、连续请求无失败。
+
+## 9. 已知限制与未验证项（如实声明）
+
+- **race detector 未运行**：本机（云电脑）无 C 工具链，并发正确性靠人工多遍审查 + 行为测试保障；
 - **跨公网 NAT 未实机验证**：`--public-ip`/`--relay-udp-port` 做到代码级确认 + 本机固定端口链路实测，
   真实 VPS 部署后建议双端 `--force-relay` + curl 验证闭环；
+- **默认 STUN 依赖公网可达性**：内置 4 个公共 STUN 均为第三方服务，受限网络可能全部不可达
+  （可 `--ice none` 关闭或 `--ice` 指定自有 STUN/TURN）；
+- **mux 跨流队头阻塞**：v2.1.0 以背压代替丢帧后，同一条 DataChannel 上一条慢流会阻塞其他流的
+  读取（对端 TCP 写入随之反压），彻底解决需引入 credit 窗口（候选方向）；
 - **flag 显式覆盖边界**：`--force-relay=false` 显式传参时配置文件的 forceRelay:true 依然生效
   （"非空才生效"语义），影响极小但存在；
 - **relay 模式数据在服务端可见明文**：设计使然，请部署在自有可信机器（README 安全章节已说明）；
 - 控制台/面板 token 走明文 HTTP，公网部署请挂 TLS 反代。
 
-## 9. 里程碑一览
+## 10. 里程碑一览
 
 | 版本 | 主题 | 关键交付 |
 | --- | --- | --- |
@@ -221,9 +254,13 @@ usage() 与错误提示文案同步 v2 语义。
 | v1.4.0 | relay 部署 | --public-ip / --relay-udp-port、部署文档 |
 | v2.0.0 | 全量审查 | 命令大幅简化、6 项并发/资源修复、配置中心化 |
 | v2.0.1 | 全量测试 | 19+17 测试体系全绿、死代码清理、文案同步 |
+| v2.1.0 | RustDesk 借鉴 | mux 不丢帧 + 别名 bug 修复、Disconnected 瞬态化、relay 限流、通道模式校验、内置默认 STUN |
 
-## 10. 后续候选方向
+## 11. 后续候选方向
 
+- mux credit 窗口（per-stream 接收窗口 + window_update），消除跨流队头阻塞；
+- mux 帧上限 16KB→64KB（SCTP 上限 65536，RustDesk MAX_FRAGMENT_PAYLOAD=60000 佐证）；
+- 服务端 relay 也注入可选默认 STUN（当前仅客户端内置，服务端需 --ice 显式配置）；
 - `--networks udp4|udp6` 参数（透传 pion SettingEngine）支持纯 v6 强制场景；
 - mipsle/openwrt 目标架构补充；
 - 社区级带宽配额与桥接统计落盘；

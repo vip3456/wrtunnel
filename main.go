@@ -98,7 +98,7 @@ func runServer(args []string) {
 	p2pTimeout := fs.Duration("p2p-timeout", 15*time.Second, "time to wait for direct P2P before relaying")
 	relayTimeout := fs.Duration("relay-timeout", 30*time.Second, "time to wait for a relay bridge")
 	var ice stringList
-	fs.Var(&ice, "ice", "ICE server (stun:host:port or user:pass@turn:host:port), repeatable")
+	fs.Var(&ice, "ice", "ICE server (stun:host:port or user:pass@turn:host:port), repeatable; empty uses the built-in STUN list (server relay connections use only what is set here)")
 	fs.Parse(args)
 
 	if *verbose {
@@ -152,7 +152,7 @@ func runClient(args []string, visitor bool) {
 	p2pTimeout := fs.Duration("p2p-timeout", 15*time.Second, "time to wait for direct P2P before relaying")
 	relayWait := fs.Duration("relay-wait", 30*time.Second, "overall wait for a working link")
 	var ice stringList
-	fs.Var(&ice, "ice", "ICE server (stun:host:port or user:pass@turn:host:port), repeatable)")
+	fs.Var(&ice, "ice", "ICE server (stun:host:port or user:pass@turn:host:port), repeatable; 'none' disables STUN entirely, empty uses the built-in STUN list")
 	quiet := fs.Bool("quiet", false, "only print errors")
 	verbose := fs.Bool("verbose", false, "enable debug logging (ICE candidates, state changes, relay signaling)")
 	webListen := fs.String("web-listen", "", "local web panel listen address, e.g. 127.0.0.1:9100 (loopback only, empty disables)")

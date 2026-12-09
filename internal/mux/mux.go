@@ -124,39 +124,66 @@ func (m *Mux) readLoop() {
 }
 
 func (m *Mux) handle(f Frame) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
-		return
-	}
 	switch f.Type {
-	case FrameOpen:
-		if m.opener != nil {
-			conn := m.opener(f.Stream, f.Service)
-			if conn == nil {
-				m.writeFrameLocked(Frame{Type: FrameClose, Stream: f.Stream})
-				return
-			}
-			s := newStream(m, f.Stream, conn)
-			m.streams[f.Stream] = s
-			// local -> remote: read from the local endpoint,
-			// forward as data frames
-			go func() {
-				_, _ = io.Copy(s, conn)
-				_ = s.Close()
-			}()
-		}
 	case FrameData:
-		if s, ok := m.streams[f.Stream]; ok {
-			select {
-			case s.in <- f.Payload:
-			default:
-				// drop on slow consumer rather than deadlock
-			}
+		m.mu.Lock()
+		if m.closed {
+			m.mu.Unlock()
+			return
 		}
-	case FrameClose:
-		if s, ok := m.streams[f.Stream]; ok {
-			s.closeLocked()
+		s, ok := m.streams[f.Stream]
+		closed := ok && s.closed
+		m.mu.Unlock()
+		if !ok || closed {
+			return
+		}
+		// Deliver without holding the mux lock. SCTP data channels are
+		// ordered and reliable, so dropping a frame would silently
+		// corrupt the tunneled TCP stream; instead the read loop waits
+		// for the consumer (borrowed from RustDesk's port-forward mux,
+		// which never discards payload either). The wait is released by
+		// s.done when the stream closes — including when its consumer
+		// dies — so it cannot deadlock. The trade-off is head-of-line
+		// blocking across streams sharing the data channel: backpressure
+		// instead of silent data loss.
+		//
+		// The payload must be copied: ReadFrame reuses the read-loop
+		// buffer, so queueing the slice directly would alias frames that
+		// the next read overwrites.
+		payload := make([]byte, len(f.Payload))
+		copy(payload, f.Payload)
+		select {
+		case s.in <- payload:
+		case <-s.done:
+			// the stream closed while we were waiting
+		}
+	case FrameOpen, FrameClose:
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.closed {
+			return
+		}
+		switch f.Type {
+		case FrameOpen:
+			if m.opener != nil {
+				conn := m.opener(f.Stream, f.Service)
+				if conn == nil {
+					m.writeFrameLocked(Frame{Type: FrameClose, Stream: f.Stream})
+					return
+				}
+				s := newStream(m, f.Stream, conn)
+				m.streams[f.Stream] = s
+				// local -> remote: read from the local endpoint,
+				// forward as data frames
+				go func() {
+					_, _ = io.Copy(s, conn)
+					_ = s.Close()
+				}()
+			}
+		case FrameClose:
+			if s, ok := m.streams[f.Stream]; ok {
+				s.closeLocked()
+			}
 		}
 	}
 }
@@ -271,16 +298,40 @@ func newStream(m *Mux, id uint32, dst io.Writer) *stream {
 }
 
 // reader forwards inbound payload data to the local endpoint. It closes
-// the endpoint when the stream ends so resources are always released.
+// the endpoint when the stream ends so resources are always released,
+// and closes the stream itself: a dead consumer must not leave the mux
+// read loop blocked forever on a full inbound queue.
 func (s *stream) reader() {
 	defer func() {
 		if c, ok := s.dst.(io.Closer); ok {
 			_ = c.Close()
 		}
+		_ = s.Close()
 	}()
-	for p := range s.in {
-		if _, err := s.dst.Write(p); err != nil {
-			return
+	for {
+		select {
+		case p, ok := <-s.in:
+			if !ok {
+				return
+			}
+			if _, err := s.dst.Write(p); err != nil {
+				return
+			}
+		case <-s.done:
+			// flush frames already queued before shutting down
+			for {
+				select {
+				case p, ok := <-s.in:
+					if !ok {
+						return
+					}
+					if _, err := s.dst.Write(p); err != nil {
+						return
+					}
+				default:
+					return
+				}
+			}
 		}
 	}
 }
@@ -300,15 +351,12 @@ func (s *stream) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// Read reads data arriving from the remote side.
+// Read reads data arriving from the remote side. Buffered payloads are
+// always flushed before EOF when the stream closes, so a close frame
+// that arrives after data frames (the normal SCTP ordering) never loses
+// data.
 func (s *stream) Read(p []byte) (int, error) {
 	for {
-		s.mux.mu.Lock()
-		closed := s.closed
-		s.mux.mu.Unlock()
-		if closed {
-			return 0, io.EOF
-		}
 		select {
 		case data, ok := <-s.in:
 			if !ok {
@@ -317,19 +365,33 @@ func (s *stream) Read(p []byte) (int, error) {
 			n := copy(p, data)
 			return n, nil
 		case <-s.done:
-			return 0, io.EOF
+			// drain anything still queued, then report EOF
+			select {
+			case data, ok := <-s.in:
+				if !ok {
+					return 0, io.EOF
+				}
+				n := copy(p, data)
+				return n, nil
+			default:
+				return 0, io.EOF
+			}
 		}
 	}
 }
 
+// ID returns the stream identifier (useful in tests and diagnostics).
+func (s *stream) ID() uint32 { return s.id }
+
 // closeLocked closes the stream without acquiring the mux lock (the
-// caller must hold it).
+// caller must hold it). s.in is never closed: frame delivery may be
+// blocked on this channel and would panic on a send to a closed
+// channel; s.done is the shutdown signal instead.
 func (s *stream) closeLocked() {
 	if s.closed {
 		return
 	}
 	s.closed = true
-	close(s.in)
 	close(s.done)
 	_ = s.mux.writeFrameLocked(Frame{Type: FrameClose, Stream: s.id})
 	delete(s.mux.streams, s.id)

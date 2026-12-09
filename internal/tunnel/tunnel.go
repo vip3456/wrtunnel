@@ -590,25 +590,52 @@ func (t *Tunnel) relayLinkFor(peer string) *link {
 	return l
 }
 
+// defaultSTUNServers is the built-in STUN list, modeled after
+// RustDesk's defaults: Cloudflare and Google for general use, plus two
+// resolvers reachable on 443/UDP for networks that only allow port 443.
+// Without any STUN server there are no server-reflexive candidates, so
+// P2P cannot be established and every link degrades to relay; that is
+// why the client injects these when no --ice server is configured.
+var defaultSTUNServers = []string{
+	"stun:stun.cloudflare.com:3478",
+	"stun:stun.l.google.com:19302",
+	"stun:stun.antisip.com:3478",
+	"stun:stun.nextcloud.com:443",
+}
+
 func (t *Tunnel) iceServers() []webrtc.ICEServer {
+	list := t.cfg.ICE
+	switch {
+	case len(list) == 0:
+		list = defaultSTUNServers // P2P needs at least one STUN server
+	case len(list) == 1 && strings.EqualFold(strings.TrimSpace(list[0]), "none"):
+		return nil // explicit opt-out (e.g. loopback-only setups)
+	}
 	var out []webrtc.ICEServer
-	for _, ice := range t.cfg.ICE {
-		if strings.HasPrefix(ice, "stun:") {
+	for _, ice := range list {
+		switch {
+		case strings.HasPrefix(ice, "stun:"):
 			out = append(out, webrtc.ICEServer{URLs: []string{ice}})
-			continue
-		}
-		if i := strings.Index(ice, "@"); i > 0 {
-			auth := ice[:i]
-			rest := ice[i+1:]
-			parts := strings.SplitN(auth, ":", 2)
-			if len(parts) == 2 && strings.HasPrefix(rest, "turn:") {
-				out = append(out, webrtc.ICEServer{
-					URLs:           []string{rest},
-					Username:       parts[0],
-					Credential:     parts[1],
-					CredentialType: webrtc.ICECredentialTypePassword,
-				})
+		case strings.HasPrefix(ice, "turns:"):
+			t.cfg.logf("warning: ICE server %q uses the unsupported turns: scheme (want stun:host:port or user:pass@turn:host:port); ignoring", ice)
+		default:
+			if i := strings.Index(ice, "@"); i > 0 {
+				auth := ice[:i]
+				rest := ice[i+1:]
+				parts := strings.SplitN(auth, ":", 2)
+				if len(parts) == 2 && strings.HasPrefix(rest, "turn:") {
+					out = append(out, webrtc.ICEServer{
+						URLs:           []string{rest},
+						Username:       parts[0],
+						Credential:     parts[1],
+						CredentialType: webrtc.ICECredentialTypePassword,
+					})
+					continue
+				}
 			}
+			// silently ignoring a malformed entry is painful to debug:
+			// P2P mysteriously degrades to relay
+			t.cfg.logf("warning: unrecognized ICE server %q (want stun:host:port or user:pass@turn:host:port); ignoring", ice)
 		}
 	}
 	return out
@@ -653,9 +680,14 @@ func (t *Tunnel) startP2P(peer string) {
 		switch s {
 		case webrtc.PeerConnectionStateConnected:
 		case webrtc.PeerConnectionStateFailed,
-			webrtc.PeerConnectionStateClosed,
-			webrtc.PeerConnectionStateDisconnected:
+			webrtc.PeerConnectionStateClosed:
 			l.noteFailure()
+		case webrtc.PeerConnectionStateDisconnected:
+			// Disconnected is transient (ICE consent lapses for a few
+			// seconds on Wi-Fi roaming, network blips); tearing the link
+			// down here would churn healthy connections. RustDesk treats
+			// it the same way: only Failed/Closed are terminal.
+			t.cfg.dbgf("p2p %s: connection disconnected (transient); keeping link", peer)
 		}
 	})
 
@@ -733,12 +765,23 @@ func (t *Tunnel) onOffer(peer string, payload []byte) {
 		t.cfg.dbgf("p2p %s: connection state: %s", peer, s)
 		switch s {
 		case webrtc.PeerConnectionStateFailed,
-			webrtc.PeerConnectionStateClosed,
-			webrtc.PeerConnectionStateDisconnected:
+			webrtc.PeerConnectionStateClosed:
 			l.noteFailure()
+		case webrtc.PeerConnectionStateDisconnected:
+			// transient; see the note in startP2P
+			t.cfg.dbgf("p2p %s: connection disconnected (transient); keeping link", peer)
 		}
 	})
 	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
+		// The mux assumes ordered, reliable delivery; a channel
+		// negotiated with maxRetransmits/maxPacketLifetime would silently
+		// corrupt tunneled TCP streams (same validation RustDesk applies
+		// to its port-forward channel).
+		if !dc.Ordered() || dc.MaxPacketLifeTime() != nil || dc.MaxRetransmits() != nil {
+			t.cfg.logf("rejecting data channel %q from %s: mux requires ordered+reliable delivery", dc.Label(), peer)
+			_ = dc.Close()
+			return
+		}
 		dc.OnOpen(func() {
 			detached, err := dc.Detach()
 			if err != nil {
@@ -856,10 +899,13 @@ func (t *Tunnel) startRelay(peer string) {
 	})
 	pc.OnConnectionStateChange(func(s webrtc.PeerConnectionState) {
 		t.cfg.dbgf("relay %s: connection state: %s", peer, s)
-		if s == webrtc.PeerConnectionStateFailed ||
-			s == webrtc.PeerConnectionStateClosed ||
-			s == webrtc.PeerConnectionStateDisconnected {
+		switch s {
+		case webrtc.PeerConnectionStateFailed,
+			webrtc.PeerConnectionStateClosed:
 			l.noteFailure()
+		case webrtc.PeerConnectionStateDisconnected:
+			// transient; see the note in startP2P
+			t.cfg.dbgf("relay %s: connection disconnected (transient); keeping link", peer)
 		}
 	})
 

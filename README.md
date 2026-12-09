@@ -1,4 +1,4 @@
-# wrtunnel v2.0.1
+# wrtunnel v2.1.0
 
 基于 WebRTC 的内网穿透 / 端口转发工具。无需组网、无需公网 IP：内网机器主动连出到一台可访问的
 信令服务器加入受密码保护的「社区」，社区成员之间优先 **P2P 直连**（ICE 打洞，数据端到端加密），
@@ -74,7 +74,7 @@ wrtunnel tcp --server ws://服务器IP:8898/ws --community myhome --password sec
 | `--api-password` | 空 | 管理 API 独立密码（空表示沿用控制台鉴权） |
 | `--config` | 空 | JSON 配置文件路径（社区、设置持久化） |
 | `--p2p-timeout` / `--relay-timeout` | 15s / 30s | 直连等待 / 中继等待时长 |
-| `--ice` | 空 | STUN/TURN 服务器，可重复：`stun:host:port` 或 `user:pass@turn:host:port` |
+| `--ice` | 空 | STUN/TURN 服务器，可重复：`stun:host:port` 或 `user:pass@turn:host:port`；**客户端为空时自动使用内置公共 STUN 列表（v2.1.0 起）**，传 `none` 彻底关闭；非法条目会输出告警不再静默忽略。服务端 relay 连接仅使用此处显式配置 |
 | `--public-ip` | 空 | 服务器在 NAT 后时对外公告的公网地址（可重复，relay 用） |
 | `--relay-udp-port` | 0 | 固定 relay 中继的 UDP 端口（0=系统随机；公网部署建议固定以便放行防火墙） |
 | `--verbose` | 关 | 开启 DEBUG 级日志 |
@@ -89,6 +89,7 @@ wrtunnel tcp --server ws://服务器IP:8898/ws --community myhome --password sec
 | `--forward` | tcp 专用，短格式 `本地端口:服务端口`（自动发现对端）或完整格式 `本地地址:对端ID:服务端口`，可重复 |
 | `--key` | 端到端加密密钥（默认取社区密码） |
 | `--force-relay` | 跳过 P2P，强制走中继 |
+| `--ice` | STUN/TURN 服务器，可重复；**空 = 自动使用内置公共 STUN 列表（v2.1.0 起）**，`none` = 彻底关闭（仅环回/直连场景） |
 | `--auto-create` | 社区不存在时自动创建（**v2.0 起默认开启**，用 `--auto-create=false` 关闭；需服务端未设置 --api-password） |
 | `--web-listen` | 本地只读 Web 面板监听地址，如 `127.0.0.1:9100`（仅允许回环，空则不启用） |
 | `--quiet` | 只输出错误 |
@@ -222,7 +223,7 @@ curl http://127.0.0.1:9000/    # 应返回 8080 服务内容
 
 ```powershell
 # 需要 Go 1.21+
-powershell -ExecutionPolicy Bypass -File build-all.ps1 -Version 2.0.1
+powershell -ExecutionPolicy Bypass -File build-all.ps1 -Version 2.1.0
 ```
 
 产物输出到 `dist/`，并自动生成 `SHA256SUMS.txt`。
@@ -230,7 +231,8 @@ powershell -ExecutionPolicy Bypass -File build-all.ps1 -Version 2.0.1
 ## 已知限制
 
 - relay 流量经服务器中转（P2P 建立失败时的兜底路径），带宽受服务器限制。
-- 未内置 TURN；在对称 NAT 场景可通过 `--ice` 挂外部 TURN 提升打通率。
+- 未内置 TURN；在对称 NAT 场景可通过 `--ice` 挂外部 TURN 提升打通率（客户端默认已内置公共 STUN 列表，`--ice none` 可关闭）。
+- 同一 DataChannel 上的一条慢流会对其他流产生背压（v2.1.0 起以背压代替丢帧，优先保证数据完整性）。
 - 控制台令牌为明文 HTTP，生产环境请置于 TLS 反向代理之后。
 
 > AI生成
