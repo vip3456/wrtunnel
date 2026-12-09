@@ -1,0 +1,232 @@
+# wrtunnel 开发全过程记录
+
+> 本文记录 wrtunnel 从立项到 v2.0.1 的完整开发历程：需求来源、架构决策、每个版本做了什么、
+> 发现并修复的关键 bug、测试方法论与已知限制。作为项目的技术档案与后续迭代的上下文。
+
+## 0. 项目概况
+
+| 项 | 内容 |
+| --- | --- |
+| 产品 | wrtunnel —— 基于 WebRTC 的内网穿透 / 端口转发工具 |
+| 语言 | Go（单二进制，CGO 关闭，纯静态编译） |
+| 版本 | v2.0.1（本档记录终点） |
+| 依赖 | gorilla/websocket、pion/webrtc/v3 及其传递依赖 |
+| 参考 | [pojntfx/weron](https://github.com/pojntfx/weron)（架构启发，代码为自研实现） |
+| 核心特性 | 免组网（双方主动连出到信令服务器）、P2P 优先 + relay 兜底、
+  服务端 Web 控制台、客户端只读面板、全平台二进制 |
+
+## 1. 需求与立项
+
+**原始需求**：基于 weron 的开源思路，开发一个"不需要组网就可以进行内外穿透、端口转发"的工具，
+同时支持 P2P 与 relay 模式，带 Web 可视化控制面板，主动完成测试并生成全平台二进制。
+
+**架构解读**（为什么不需要组网）：
+
+- 双方都只**主动连出**到一台信令服务器加入受密码保护的「社区」，无需任何一方具备公网 IP 或端口映射；
+- 数据面按优先级自动选择路径：P2P 直连（ICE/STUN 打洞，DTLS 端到端加密，服务器不可见明文）→
+  失败自动降级 relay（服务端为两端各建一条 WebRTC 连接桥接，无需独立 TURN）。
+
+**与 weron 的差异**：
+
+| | weron | wrtunnel |
+| --- | --- | --- |
+| relay | 依赖外部 TURN | 信令服务器内建桥接 |
+| 多路复用 | 每条转发一条 DataChannel | 自研 11 字节帧头 mux，一条 DataChannel 承载任意多 TCP 流 |
+| 控制台 | 无 | 服务端管理控制台 + 客户端只读面板 |
+| 分发 | 多命令 | 单二进制 CLI + 配置文件/环境变量 |
+
+## 2. v1.0.0 —— 初始实现
+
+### 代码结构
+
+```
+wrtunnel/
+├── main.go                  # CLI：server / client / tcp 三个子命令
+├── internal/
+│   ├── wire/                # 信令协议 + AES-256-GCM 端到端加密信封
+│   ├── mux/                 # DataChannel 上的 TCP 流多路复用
+│   ├── signal/              # 信令+relay 服务器（含 Web 控制台）
+│   ├── tunnel/              # 客户端：P2P 建立、relay 降级、重连
+│   ├── console/             # 服务端控制台前端（内嵌 HTML）
+│   └── panel/               # 客户端面板前端（v1.3.0 加入）
+└── build-all.ps1            # 全平台交叉编译脚本
+```
+
+### 关键设计决策
+
+1. **多路复用帧格式**：`4B 长度 + 1B 类型 + 4B 流 ID + 2B 服务端口`，一条 TCP 流一个 stream ID，
+   单条 DataChannel 上的 mux 让任意多端口转发共享一条 WebRTC 连接。
+2. **信令安全**：社区密码派生密钥（SHA-256 → AES-256-GCM）加密 P2P 信令，服务器只见密文；
+   少量服务器侧控制帧（hello/relay-req/bye）设计为明文。
+3. **防 glare**：确定性发起——客户端 ID 较小的一方发 offer，彻底规避 SDP 冲突。
+4. **relay 桥接**：两端各自与服务器建 WebRTC 连接，服务端 io.Copy 双向桥接；桥接协调
+   （relay-req/relay-ok）通过信令通道完成，无需额外组件。
+5. **回环之外的 Web 控制台强制 token**；管理 API 可选独立密码。
+
+### v1.0.0 期间修复的重要 bug（开发中逐一发现）
+
+- pion DataChannel 必须 Detach 后传入 mux（一次 Read 返回整条 SCTP 消息，缓冲区小于消息即
+  `io.ErrShortBuffer`，ReadFrame 改为整帧读取）；
+- 服务端读协程首条消息后误 return 导致会话立即断开；
+- 成员列表在注册前计算（否则新成员收到自己的 hello）；
+- relay 协调的一串竞态：requestRelay 因 link 不存在静默返回、relay-req 转发丢 From、
+  relay-ok 收件人写反、第二次 relay-ok 并发替换进行中的 relay link 导致激活丢失；
+- 单条链接路下发起方流不应启动 reader（否则入站数据被丢弃）。
+
+### 验证
+
+15 项单元与集成测试（帧/加密/信令/管理 API/端到端 P2P/强制 relay），vet 干净，
+11 个平台交叉编译 + 二进制格式头逐个核验（PE/ELF/Mach-O），Windows 实机冒烟通过。
+
+## 3. IPv6 支持确认（v1.0.0 后的专项验证）
+
+用户提问"是否支持 IPv6"，做了三层实测：
+
+1. **监听/拨号**：`net.Listen("tcp")` 天然双栈，`--listen :8898` 实测同时绑定 `0.0.0.0` 与 `[::]`；
+2. **全链路 `::1` 实测**：server `[::1]:8898` → client `ws://[::1]:8898/ws` → tcp `[::1]:9000` →
+   curl HTTP 200，控制台与状态 API 同样通过；
+3. **ICE 数据面**：确认 pion/ice 按 RFC 8445 只收集全局/ULA IPv6 候选，排除 link-local 与回环
+   ——这是 WebRTC 标准行为而非缺陷；STUN/TURN URL 的 v6 字面量原样透传支持。
+
+结论：控制面与转发面完整支持，P2P 数据面需双方有全局/ULA v6 地址（无则自动回落 v4/relay）。
+使用要点：v6 字面量一律加方括号。
+
+## 4. v1.1.x —— 日志增强与错误诊断
+
+**需求**：命令行日志不够详细。
+
+**实现**：
+
+- 三级日志：默认 INFO（连接/对端上下线/链路 UP-DOWN/每连接流量摘要）、`--verbose`（ICE 候选
+  地址与类型、连接状态机变化、relay 信令）、`--quiet`（仅错误）；
+- 每个转发连接输出关闭摘要：`sent 155 B, received 160 B, duration 146ms`；
+- 服务端补 `--verbose` DEBUG 级。
+
+**期间发现并修复的真实缺陷**：暴露端本地 TCP 连接从未被主动关闭（mux 的 reader 只关流不关本地端点），
+半开连接泄漏——修复后由流结束统一关闭端点。
+
+**bad handshake 事件驱动的改进**：用户实测遇到 `websocket: bad handshake`，逐层诊断后：
+
+- 握手失败时输出实际 HTTP 状态码 + 响应体片段 + 场景化提示（路径少 `/ws` / 连到控制台端口 /
+  社区不存在 / 密码错误，四种场景四种指引）——所有场景均实测复现验证；
+- 重连改为指数退避（3s→6s→…→30s 封顶），配置性错误不再刷屏。
+
+## 5. v2.0.0 之前的体验打磨
+
+### v1.2.0：--auto-create
+
+用户第二次遇到 "community not found"。与其反复教手动建社区，不如消除摩擦点：客户端遇到
+社区不存在时自动 POST 管理 API 创建（服务端 upsert 幂等）并 0 延迟重连。实测：
+server 不建社区 → client 首连 → 自动创建 → 立即重连 → 隧道 GET 200。
+
+### v1.3.0：客户端只读面板
+
+用户问"client 有没有单独的控制台"——当时没有。补上：
+
+- `--web-listen 127.0.0.1:9100` 启动本机只读面板（连接状态、链路表含 p2p/relay 模式与双向字节、
+  最近 200 条事件日志，3 秒自动刷新）；
+- 刻意只读 + 强制回环：定位是排障观测窗而非管理入口，避免引入本地攻击面（绑非回环直接拒绝，
+  已实测）；
+- tunnel 层为此新增 `Snapshot()` 状态导出与 DataChannel 字节计数（dcCounter 包装）。
+
+### v1.4.0：relay 服务器部署能力
+
+用户问"如何设置 relay 服务器"。审查内建 relay 的网络实现时发现公网部署两个真实坑：
+
+- **随机 UDP 端口**：防火墙无法放行 → 新增 `--relay-udp-port`（ICE UDPMux 绑定固定端口）；
+- **NAT 后候选是内网 IP**：公网客户端无法回连 → 新增 `--public-ip`（NAT 1:1 映射公告）。
+
+服务端启动日志会明确打印生效的 relay 配置；新增 TestRelayUDPPortBinding 验证绑定与冲突路径。
+README 增加"部署 relay 服务器"章节（三种形态 + systemd 单元 + 验证方法 + 安全建议）。
+
+## 6. v2.0.0 —— 两遍全量代码审查驱动的版本
+
+**需求背景**：用户要求"完整分析并审核源代码至少两遍，做必要优化；--auto-create 应该默认完成社区创建，
+执行命令有些繁琐"。
+
+**第一遍（按模块通读）+ 第二遍（并发/生命周期/资源释放专项）确认的问题清单与处置**：
+
+| 问题 | 处置 |
+| --- | --- |
+| 命令繁琐（5-7 个参数） | **配置文件 + 环境变量 + 短格式 forward + auto-create 默认开**（见下） |
+| server：新成员入会 `cc.out <- msg` 无防满（两处） | 慢消费者可致 goroutine 永久阻塞泄漏 → select+default 丢弃记日志 |
+| server：握手早期 3 条失败路径不关 ws | 补齐 Close |
+| mux：流写入持全局锁 | 单慢流阻塞所有流（队头阻塞）→ 写路径只持 wmu |
+| server：不可识别消息静默丢弃 | 加 debug 日志 |
+| randomID 三处重复实现 | 收敛为 wire.RandomID |
+
+**命令简化成果**（全部真实验证）：
+
+```bash
+# 旧（5-7 参数，还要先建社区、查对端 ID）
+wrtunnel client --server ws://ip:8898/ws --community home --password pw --expose 127.0.0.1:8080
+wrtunnel tcp --server ws://ip:8898/ws --community home --password pw --forward 127.0.0.1:9000:<64位ID>:8080
+
+# 新（auto-create 默认开 + 短格式 forward 自动发现对端）
+wrtunnel client --config myhome.json
+wrtunnel tcp --config myhome.json          # 或纯环境变量 WRTUNNEL_*
+wrtunnel tcp --forward 9000:8080           # 短格式：本地端口:服务端口
+```
+
+优先级：命令行 > 环境变量（`WRTUNNEL_SERVER/COMMUNITY/PASSWORD/CONFIG`）> 配置文件。
+自动发现规则：恰好一个对端暴露该服务端口则直用；多个则报错列出 ID 提示显式指定。
+
+**开发中踩的坑（记录以儆效尤）**：
+
+- PowerShell 5.1 对 LF 换行的 `.ps1` 不认反引号续行 → 所有脚本统一 CRLF；
+- Windows 记事本/PowerShell 5.1 生成的 JSON 带 UTF-8 BOM，Go json 解析失败 →
+  客户端配置读取容忍 BOM（这本身就是一个真实用户会撞上的 bug，主动修掉）；
+- 新写的 auto-peer 测试首跑失败，系统性排查（独立复现脚本 → 定位 ServeListener 错误 →
+  发现测试固定端口被残留进程占用）后确认是测试问题而非产品缺陷，改临时端口通过——
+  副产品：让 ServeListener 的 listen 错误从被 goroutine 吞掉变得可见。
+
+## 7. v2.0.1 —— 全量功能测试 + 源码整理
+
+**测试体系（19 项真实进程级 + 17 项单元/集成，全绿）**：
+
+| 组 | 覆盖 |
+| --- | --- |
+| 参数与错误路径 | 缺参退出码、`--auto-create=false` 提示、面板拒绝非回环 |
+| 隧道能力 | P2P 打通、强制 relay、短格式自动发现、10 并发 |
+| 配置形态 | 配置文件（含 BOM）、环境变量 |
+| 可视化 | 服务端控制台、双端面板状态对账（字节计数双向吻合） |
+| 网络栈 | 纯 IPv6 全链路（server/client/tcp 均 `[::1]`） |
+| 稳定性 | 对端退出通知、新 visitor 重加入、server 重启指数退避重连 + 社区持久化恢复 |
+
+**源码整理**：删除死代码（link.retried 字段、无消费者的 failedCh/onceFailed、无调用方的
+mux.WriteFrameSafe、3 处赋值即丢弃语句、第 4 处重复 ID 生成器 main.randomToken）；
+usage() 与错误提示文案同步 v2 语义。
+
+**本档记录时的状态**：vet/gofmt 干净，全部测试通过，11 平台二进制 + SHA256SUMS。
+
+## 8. 已知限制与未验证项（如实声明）
+
+- **race detector 未运行**：本机（云电脑）无 C 工具链，并发正确性靠人工两遍审查 + 行为测试保障；
+- **跨公网 NAT 未实机验证**：`--public-ip`/`--relay-udp-port` 做到代码级确认 + 本机固定端口链路实测，
+  真实 VPS 部署后建议双端 `--force-relay` + curl 验证闭环；
+- **flag 显式覆盖边界**：`--force-relay=false` 显式传参时配置文件的 forceRelay:true 依然生效
+  （"非空才生效"语义），影响极小但存在；
+- **relay 模式数据在服务端可见明文**：设计使然，请部署在自有可信机器（README 安全章节已说明）；
+- 控制台/面板 token 走明文 HTTP，公网部署请挂 TLS 反代。
+
+## 9. 里程碑一览
+
+| 版本 | 主题 | 关键交付 |
+| --- | --- | --- |
+| v1.0.0 | 初始实现 | 全部核心功能 + 15 测试 + 11 平台二进制 |
+| v1.1.0 | 日志增强 | 三级日志、流生命周期统计、修复本地连接泄漏 |
+| v1.1.1-2 | 错误诊断 | bad handshake 场景化提示（4 种）、指数退避重连 |
+| v1.2.0 | auto-create | 社区不存在自动创建并立即重连 |
+| v1.3.0 | 客户端面板 | --web-listen 只读观测面板（链路/流量/事件） |
+| v1.4.0 | relay 部署 | --public-ip / --relay-udp-port、部署文档 |
+| v2.0.0 | 全量审查 | 命令大幅简化、6 项并发/资源修复、配置中心化 |
+| v2.0.1 | 全量测试 | 19+17 测试体系全绿、死代码清理、文案同步 |
+
+## 10. 后续候选方向
+
+- `--networks udp4|udp6` 参数（透传 pion SettingEngine）支持纯 v6 强制场景；
+- mipsle/openwrt 目标架构补充；
+- 社区级带宽配额与桥接统计落盘；
+- 控制台 TLS 一体化（内嵌自签或 ACME）。
+
+> AI生成

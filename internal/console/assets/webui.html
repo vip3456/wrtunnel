@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>wrtunnel 控制台</title>
+<style>
+  :root {
+    --bg: #14171c; --panel: #1b1f27; --panel2: #20252e; --line: #2c333f;
+    --text: #d6dae1; --muted: #8b93a1; --accent: #7fb77e; --warn: #d8a657;
+    --danger: #d9737a;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+         background: var(--bg); color: var(--text); font-size: 14px; }
+  header { display: flex; align-items: baseline; gap: 14px; padding: 14px 20px;
+           border-bottom: 1px solid var(--line); background: var(--panel); flex-wrap: wrap; }
+  header h1 { font-size: 17px; margin: 0; font-weight: 600; letter-spacing: .5px; }
+  header .sub { color: var(--muted); font-size: 12px; }
+  main { max-width: 1080px; margin: 0 auto; padding: 18px 20px 60px; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+          gap: 10px; margin-bottom: 18px; }
+  .kpi { background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+         padding: 12px 14px; }
+  .kpi b { display: block; font-size: 22px; font-weight: 600; color: var(--accent); }
+  .kpi span { color: var(--muted); font-size: 12px; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+            padding: 14px 16px; margin-bottom: 16px; }
+  section h2 { font-size: 14px; margin: 0 0 10px; color: var(--text);
+               border-left: 3px solid var(--accent); padding-left: 8px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; color: var(--muted); font-weight: 500; padding: 6px 8px;
+       border-bottom: 1px solid var(--line); white-space: nowrap; }
+  td { padding: 6px 8px; border-bottom: 1px solid var(--panel2); vertical-align: top; }
+  tr:last-child td { border-bottom: none; }
+  code { font-family: Consolas, monospace; font-size: 12px; color: var(--accent);
+         background: var(--panel2); padding: 1px 5px; border-radius: 4px; }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 11px; }
+  .badge.relay { background: #3d3320; color: var(--warn); }
+  .badge.p2p { background: #24382a; color: var(--accent); }
+  .muted { color: var(--muted); }
+  button { background: var(--panel2); color: var(--text); border: 1px solid var(--line);
+           border-radius: 6px; padding: 5px 12px; cursor: pointer; font-size: 13px; }
+  button:hover { border-color: var(--accent); }
+  button.danger:hover { border-color: var(--danger); color: var(--danger); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #10130f;
+                   font-weight: 600; }
+  label { display: block; margin: 10px 0 4px; color: var(--muted); font-size: 12px; }
+  input, textarea { width: 100%; background: var(--panel2); color: var(--text);
+                    border: 1px solid var(--line); border-radius: 6px; padding: 7px 9px;
+                    font-size: 13px; font-family: inherit; }
+  textarea { font-family: Consolas, monospace; font-size: 12px; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .events { max-height: 220px; overflow-y: auto; font-family: Consolas, monospace;
+            font-size: 12px; line-height: 1.7; }
+  .events div { color: var(--muted); }
+  .events .kind { color: var(--accent); }
+  #token-overlay { position: fixed; inset: 0; background: rgba(10,12,15,.82);
+                   display: flex; align-items: center; justify-content: center; z-index: 10; }
+  #token-overlay .box { width: 340px; background: var(--panel); padding: 22px;
+                        border: 1px solid var(--line); border-radius: 10px; }
+  #token-overlay h3 { margin: 0 0 6px; font-size: 15px; }
+  #token-overlay p { color: var(--muted); font-size: 12px; margin: 0 0 12px; }
+  .empty { color: var(--muted); padding: 10px 4px; }
+</style>
+</head>
+<body>
+<div id="token-overlay">
+  <div class="box">
+    <h3>访问令牌</h3>
+    <p>控制台需要访问令牌，可在启动参数 --token 或配置文件中设置。</p>
+    <input id="token-input" placeholder="输入 token" autofocus>
+    <div style="margin-top:12px;text-align:right">
+      <button class="primary" onclick="saveToken()">进入</button>
+    </div>
+  </div>
+</div>
+
+<header>
+  <h1>wrtunnel 控制台</h1>
+  <span class="sub" id="server-info">连接中…</span>
+  <span style="flex:1"></span>
+  <span class="sub" id="clock"></span>
+</header>
+
+<main>
+  <div class="kpis">
+    <div class="kpi"><b id="k-communities">0</b><span>社区</span></div>
+    <div class="kpi"><b id="k-clients">0</b><span>在线客户端</span></div>
+    <div class="kpi"><b id="k-links">0</b><span>Relay 链路</span></div>
+    <div class="kpi"><b id="k-bytes">0</b><span>中继流量</span></div>
+  </div>
+
+  <section>
+    <h2>社区</h2>
+    <div style="display:grid;grid-template-columns:1fr 1fr auto;gap:8px;margin-bottom:10px">
+      <input id="new-community" placeholder="社区 ID，如 home">
+      <input id="new-password" placeholder="社区密码">
+      <button class="primary" onclick="createCommunity()">创建</button>
+    </div>
+    <table>
+      <thead><tr><th>ID</th><th>客户端</th><th>持久</th><th>端到端密钥</th><th>操作</th></tr></thead>
+      <tbody id="communities-body"></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>在线客户端</h2>
+    <table>
+      <thead><tr><th>社区</th><th>ID</th><th>暴露的服务</th><th>接入时间</th></tr></thead>
+      <tbody id="clients-body"></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Relay 链路（P2P 直连流量端到端加密，服务端不可见）</h2>
+    <table>
+      <thead><tr><th>客户端 A</th><th>客户端 B</th><th>模式</th><th>上行</th><th>下行</th><th>建立时间</th></tr></thead>
+      <tbody id="links-body"></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>配置</h2>
+    <div class="row">
+      <div>
+        <label>控制台监听地址</label>
+        <input id="cfg-console" placeholder="127.0.0.1:8899">
+        <label>信令监听地址</label>
+        <input id="cfg-listen" placeholder=":8898">
+      </div>
+      <div>
+        <label>管理 API 密码（留空则不启用认证）</label>
+        <input id="cfg-apipass" placeholder="未设置">
+        <label>控制台令牌</label>
+        <input id="cfg-token" placeholder="未设置">
+      </div>
+    </div>
+    <label>ICE 服务器（每行一个，stun:host:port 或 user:pass@turn:host:port）</label>
+    <textarea id="cfg-ice" rows="3"></textarea>
+    <div class="row">
+      <div>
+        <label>心跳间隔（如 10s）</label>
+        <input id="cfg-heartbeat" placeholder="10s">
+      </div>
+      <div>
+        <label>P2P 等待超时（如 15s）</label>
+        <input id="cfg-p2p" placeholder="15s">
+      </div>
+      <div>
+        <label>Relay 建立超时（如 30s）</label>
+        <input id="cfg-relay" placeholder="30s">
+      </div>
+    </div>
+    <div style="margin-top:12px">
+      <button class="primary" onclick="saveConfig()">保存配置</button>
+      <button onclick="loadConfig()">重新载入</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>事件流</h2>
+    <div class="events" id="events"></div>
+  </section>
+</main>
+
+<script>
+const TOKEN_KEY = 'wrtunnel_token';
+let token = localStorage.getItem(TOKEN_KEY) || new URLSearchParams(location.search).get('token') || '';
+let statusTimer = null;
+
+function api(path, opts) {
+  return fetch(path, Object.assign({
+    headers: { 'X-WRT-Token': token }
+  }, opts));
+}
+
+function fmtBytes(n) {
+  if (n > 1<<30) return (n/(1<<30)).toFixed(2) + ' GiB';
+  if (n > 1<<20) return (n/(1<<20)).toFixed(2) + ' MiB';
+  if (n > 1<<10) return (n/(1<<10)).toFixed(2) + ' KiB';
+  return n + ' B';
+}
+
+function fmtTime(t) {
+  return new Date(t).toLocaleTimeString('zh-CN', { hour12: false });
+}
+
+function saveToken() {
+  token = document.getElementById('token-input').value.trim();
+  if (!token) return;
+  localStorage.setItem(TOKEN_KEY, token);
+  document.getElementById('token-overlay').style.display = 'none';
+  refresh();
+}
+
+function showOverlay(reason) {
+  document.getElementById('token-overlay').style.display = 'flex';
+  if (statusTimer) { clearInterval(statusTimer); statusTimer = null; }
+}
+
+async function refresh() {
+  const r = await api('/api/status');
+  if (r.status === 401) { showOverlay(); return; }
+  const s = await r.json();
+  document.getElementById('server-info').textContent =
+    `v${s.version} · 信令 ${s.listen} · 运行 ${Math.round(s.uptime/1000)}s`;
+  document.getElementById('k-communities').textContent = s.communities.length;
+  document.getElementById('k-clients').textContent = s.clients.length;
+  document.getElementById('k-links').textContent = s.links.length;
+  const total = s.links.reduce((a, l) => a + l.bytesUp + l.bytesDown, 0);
+  document.getElementById('k-bytes').textContent = fmtBytes(total);
+
+  document.getElementById('communities-body').innerHTML = s.communities.map(c =>
+    `<tr><td><code>${c.id}</code></td><td>${c.clients}</td>
+     <td>${c.persistent ? '是' : '否'}</td>
+     <td><code>${c.key || '—'}</code></td>
+     <td><button class="danger" onclick="delCommunity('${c.id}')">删除</button></td></tr>`
+  ).join('') || `<tr><td colspan="5" class="empty">暂无社区，请通过下方创建</td></tr>`;
+
+  document.getElementById('clients-body').innerHTML = s.clients.map(c =>
+    `<tr><td><code>${c.community}</code></td><td><code>${c.id}</code></td>
+     <td>${(c.services||[]).map(x => `<code>${x}</code>`).join(' ') || '—'}</td>
+     <td class="muted">${fmtTime(c.since)}</td></tr>`
+  ).join('') || `<tr><td colspan="4" class="empty">暂无在线客户端</td></tr>`;
+
+  document.getElementById('links-body').innerHTML = s.links.map(l =>
+    `<tr><td><code>${l.a}</code></td><td><code>${l.b}</code></td>
+     <td><span class="badge relay">${l.mode}</span></td>
+     <td>${fmtBytes(l.bytesUp)}</td><td>${fmtBytes(l.bytesDown)}</td>
+     <td class="muted">${fmtTime(l.since)}</td></tr>`
+  ).join('') || `<tr><td colspan="6" class="empty">暂无 relay 链路（P2P 直连不经过服务端）</td></tr>`;
+}
+
+async function loadConfig() {
+  const r = await api('/api/config');
+  if (r.status === 401) { showOverlay(); return; }
+  const c = await r.json();
+  document.getElementById('cfg-console').value = c.consoleListen || '';
+  document.getElementById('cfg-listen').value = c.listen || '';
+  document.getElementById('cfg-apipass').value = c.apiPassword || '';
+  document.getElementById('cfg-token').value = c.token || '';
+  document.getElementById('cfg-ice').value = (c.iceServers || []).join('\n');
+  document.getElementById('cfg-heartbeat').value = c.heartbeat || '';
+  document.getElementById('cfg-p2p').value = c.p2pTimeout || '';
+  document.getElementById('cfg-relay').value = c.relayTimeout || '';
+}
+
+async function saveConfig() {
+  const body = {
+    consoleListen: document.getElementById('cfg-console').value.trim(),
+    listen: document.getElementById('cfg-listen').value.trim(),
+    apiPassword: document.getElementById('cfg-apipass').value,
+    token: document.getElementById('cfg-token').value.trim(),
+    iceServers: document.getElementById('cfg-ice').value.split('\n').map(s => s.trim()).filter(Boolean),
+    heartbeat: document.getElementById('cfg-heartbeat').value.trim(),
+    p2pTimeout: document.getElementById('cfg-p2p').value.trim(),
+    relayTimeout: document.getElementById('cfg-relay').value.trim(),
+  };
+  const r = await api('/api/config', {
+    method: 'PUT',
+    headers: { 'X-WRT-Token': token, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  alert(r.ok ? '配置已保存' : '保存失败：' + r.status);
+}
+
+async function delCommunity(id) {
+  if (!confirm(`删除社区 ${id}？所有成员将被断开。`)) return;
+  const auth = btoa('admin:' + (document.getElementById('cfg-apipass').value || ''));
+  await fetch('/api/communities?community=' + encodeURIComponent(id), {
+    method: 'DELETE',
+    headers: { 'Authorization': 'Basic ' + auth, 'X-WRT-Token': token }
+  });
+  refresh();
+}
+
+async function createCommunity() {
+  const id = document.getElementById('new-community').value.trim();
+  const password = document.getElementById('new-password').value;
+  if (!id || !password) { alert('请填写社区 ID 和密码'); return; }
+  const auth = btoa('admin:' + (document.getElementById('cfg-apipass').value || ''));
+  const r = await fetch('/api/communities?community=' + encodeURIComponent(id) + '&password=' + encodeURIComponent(password), {
+    method: 'POST',
+    headers: { 'Authorization': 'Basic ' + auth, 'X-WRT-Token': token }
+  });
+  if (!r.ok) { alert('创建失败：' + r.status); return; }
+  const c = await r.json();
+  document.getElementById('new-community').value = '';
+  document.getElementById('new-password').value = '';
+  alert(`社区 ${c.id} 已创建，端到端密钥：${c.key}\n请妥善保存，客户端需用 --key 指定（或使用社区密码）。`);
+  refresh();
+}
+
+function connectEvents() {
+  if (!token) return;
+  const es = new EventSource('/api/events?token=' + encodeURIComponent(token));
+  es.onmessage = e => {
+    const ev = JSON.parse(e.data);
+    const box = document.getElementById('events');
+    const div = document.createElement('div');
+    div.innerHTML = `<span class="kind">[${fmtTime(ev.time)}]</span> ${ev.kind}
+      ${ev.community ? '· ' + ev.community : ''} ${ev.client ? '· ' + ev.client : ''}
+      ${ev.a ? '· ' + ev.a + ' ⇄ ' + ev.b : ''}`;
+    box.prepend(div);
+    while (box.children.length > 200) box.lastChild.remove();
+  };
+}
+
+function tick() {
+  document.getElementById('clock').textContent = new Date().toLocaleString('zh-CN', { hour12: false });
+}
+setInterval(tick, 1000); tick();
+
+if (token) {
+  document.getElementById('token-overlay').style.display = 'none';
+  refresh();
+  connectEvents();
+  statusTimer = setInterval(refresh, 3000);
+  loadConfig();
+}
+</script>
+</body>
+</html>

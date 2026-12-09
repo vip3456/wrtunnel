@@ -1,0 +1,371 @@
+// Package mux implements a small multiplexing protocol that carries many
+// independent byte streams over a single WebRTC data channel.
+//
+// Frame layout (all integers big-endian):
+//
+//	+--------+--------+----------------+--------+----------------------+
+//	| length | type   | stream id      | service| payload              |
+//	| 4 B    | 1 B    | 4 B             | 2 B    | length - 7 bytes     |
+//	+--------+--------+----------------+--------+----------------------+
+//
+// Types: 1 = open (initiator picks the stream id and service port),
+// 2 = data, 3 = close. A stream is bidirectional; either side may send
+// data. The peer that receives an open frame is responsible for creating
+// the corresponding stream (e.g. dialing the local TCP service).
+package mux
+
+import (
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"sync"
+	"time"
+)
+
+const (
+	FrameOpen   = 1
+	FrameData   = 2
+	FrameClose  = 3
+	frameHeader = 11    // 4 len + 1 type + 4 stream + 2 service
+	maxFrame    = 16384 // stay within a single SCTP message
+)
+
+var (
+	ErrFrameTooLarge = errors.New("mux: frame too large")
+	ErrUnknownStream = errors.New("mux: unknown stream")
+)
+
+// Frame is a decoded mux frame.
+type Frame struct {
+	Type    byte
+	Stream  uint32
+	Service uint16
+	Payload []byte
+}
+
+// ReadFrame reads exactly one frame from r. The underlying reader must
+// yield whole frames per Read call (pion data channels deliver one SCTP
+// message per Read, and fail with io.ErrShortBuffer if the caller's
+// buffer is smaller than the message), so buf must be able to hold a
+// full frame.
+func ReadFrame(r io.Reader, buf []byte) (Frame, error) {
+	if len(buf) < frameHeader {
+		return Frame{}, errors.New("read buffer too small")
+	}
+	n, err := io.ReadAtLeast(r, buf, frameHeader)
+	if err != nil {
+		return Frame{}, err
+	}
+	size := binary.BigEndian.Uint32(buf[0:4])
+	if size < frameHeader || size > maxFrame || int(size) != n {
+		return Frame{}, ErrFrameTooLarge
+	}
+	return Frame{
+		Type:    buf[4],
+		Stream:  binary.BigEndian.Uint32(buf[5:9]),
+		Service: binary.BigEndian.Uint16(buf[9:11]),
+		Payload: buf[frameHeader:n],
+	}, nil
+}
+
+// WriteFrame writes one frame to w.
+func WriteFrame(w io.Writer, f Frame) error {
+	n := frameHeader + len(f.Payload)
+	buf := make([]byte, n)
+	binary.BigEndian.PutUint32(buf[0:4], uint32(n))
+	buf[4] = f.Type
+	binary.BigEndian.PutUint32(buf[5:9], f.Stream)
+	binary.BigEndian.PutUint16(buf[9:11], f.Service)
+	copy(buf[frameHeader:], f.Payload)
+	_, err := w.Write(buf)
+	return err
+}
+
+// OpenOpener is called when an open frame for a new stream arrives. It
+// must return the local endpoint for the stream (typically a TCP conn),
+// or nil to reject the stream (a close frame is then sent back
+// automatically).
+type OpenOpener func(stream uint32, service uint16) io.ReadWriteCloser
+
+// Mux multiplexes streams over a single channel.
+type Mux struct {
+	mu      sync.Mutex
+	closed  bool
+	dc      io.ReadWriteCloser
+	wmu     sync.Mutex // serializes writes to the underlying channel
+	streams map[uint32]*stream
+	opener  OpenOpener
+}
+
+// New creates a mux over dc. opener handles incoming open frames; if
+// opener is nil, incoming open frames are rejected.
+func New(dc io.ReadWriteCloser, opener OpenOpener) *Mux {
+	m := &Mux{
+		dc:      dc,
+		streams: make(map[uint32]*stream),
+		opener:  opener,
+	}
+	go m.readLoop()
+	return m
+}
+
+func (m *Mux) readLoop() {
+	buf := make([]byte, maxFrame)
+	for {
+		f, err := ReadFrame(m.dc, buf)
+		if err != nil {
+			m.closeAll()
+			return
+		}
+		m.handle(f)
+	}
+}
+
+func (m *Mux) handle(f Frame) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return
+	}
+	switch f.Type {
+	case FrameOpen:
+		if m.opener != nil {
+			conn := m.opener(f.Stream, f.Service)
+			if conn == nil {
+				m.writeFrameLocked(Frame{Type: FrameClose, Stream: f.Stream})
+				return
+			}
+			s := newStream(m, f.Stream, conn)
+			m.streams[f.Stream] = s
+			// local -> remote: read from the local endpoint,
+			// forward as data frames
+			go func() {
+				_, _ = io.Copy(s, conn)
+				_ = s.Close()
+			}()
+		}
+	case FrameData:
+		if s, ok := m.streams[f.Stream]; ok {
+			select {
+			case s.in <- f.Payload:
+			default:
+				// drop on slow consumer rather than deadlock
+			}
+		}
+	case FrameClose:
+		if s, ok := m.streams[f.Stream]; ok {
+			s.closeLocked()
+		}
+	}
+}
+
+func (m *Mux) writeFrameLocked(f Frame) error {
+	if m.closed {
+		return net.ErrClosed
+	}
+	m.wmu.Lock()
+	defer m.wmu.Unlock()
+	return WriteFrame(m.dc, f)
+}
+
+// writeFrameUnsafe writes without checking m.closed (the caller has
+// already checked) but still serializes via wmu.
+func (m *Mux) writeFrameUnsafe(f Frame) error {
+	m.wmu.Lock()
+	defer m.wmu.Unlock()
+	return WriteFrame(m.dc, f)
+}
+
+// isClosed reports whether the mux is closed.
+func (m *Mux) isClosed() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.closed
+}
+
+// WriteFrameSafe writes a frame from any goroutine.
+func (m *Mux) WriteFrameSafe(f Frame) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.writeFrameLocked(f)
+}
+
+// Open opens a new outbound stream for the given service port and
+// returns it. The returned stream implements io.ReadWriteCloser.
+func (m *Mux) Open(service uint16) (*stream, error) {
+	var id uint32
+	for {
+		id = randStreamID()
+		m.mu.Lock()
+		if _, ok := m.streams[id]; !ok {
+			m.mu.Unlock()
+			break
+		}
+		m.mu.Unlock()
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return nil, net.ErrClosed
+	}
+	s := newStream(m, id, nil)
+	m.streams[id] = s
+	if err := m.writeFrameLocked(Frame{Type: FrameOpen, Stream: id, Service: service}); err != nil {
+		delete(m.streams, id)
+		return nil, err
+	}
+	return s, nil
+}
+
+// closeAll closes every stream and marks the mux closed.
+func (m *Mux) closeAll() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.closed = true
+	for _, s := range m.streams {
+		s.closeLocked()
+	}
+	m.streams = make(map[uint32]*stream)
+}
+
+// Close closes the mux and its underlying channel.
+func (m *Mux) Close() error {
+	m.closeAll()
+	if m.dc != nil {
+		return m.dc.Close()
+	}
+	return nil
+}
+
+// Stream is an alias exported for use outside the package.
+type Stream = stream
+
+// stream is one multiplexed connection, e.g. a tunneled TCP stream.
+// It implements io.ReadWriteCloser so either side can pipe a TCP conn
+// through it with plain io.Copy.
+type stream struct {
+	mux    *Mux
+	id     uint32
+	mu     sync.Mutex
+	closed bool
+	in     chan []byte
+	dst    io.Writer // peer side: destination for inbound data (local conn)
+	done   chan struct{}
+}
+
+func newStream(m *Mux, id uint32, dst io.Writer) *stream {
+	s := &stream{
+		mux:  m,
+		id:   id,
+		in:   make(chan []byte, 64),
+		dst:  dst,
+		done: make(chan struct{}),
+	}
+	if dst != nil {
+		// responder side: forward inbound payloads to the local endpoint
+		go s.reader()
+	}
+	return s
+}
+
+// reader forwards inbound payload data to the local endpoint. It closes
+// the endpoint when the stream ends so resources are always released.
+func (s *stream) reader() {
+	defer func() {
+		if c, ok := s.dst.(io.Closer); ok {
+			_ = c.Close()
+		}
+	}()
+	for p := range s.in {
+		if _, err := s.dst.Write(p); err != nil {
+			return
+		}
+	}
+}
+
+// Write sends data to the remote side of the stream. It does NOT hold
+// the mux lock while writing: frame emission is serialized only by the
+// write mutex, so a slow stream cannot stall the others (no head-of-line
+// blocking on the mux level).
+func (s *stream) Write(p []byte) (int, error) {
+	if s.mux.isClosed() {
+		return 0, net.ErrClosed
+	}
+	err := s.mux.writeFrameUnsafe(Frame{Type: FrameData, Stream: s.id, Payload: p})
+	if err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// Read reads data arriving from the remote side.
+func (s *stream) Read(p []byte) (int, error) {
+	for {
+		s.mux.mu.Lock()
+		closed := s.closed
+		s.mux.mu.Unlock()
+		if closed {
+			return 0, io.EOF
+		}
+		select {
+		case data, ok := <-s.in:
+			if !ok {
+				return 0, io.EOF
+			}
+			n := copy(p, data)
+			return n, nil
+		case <-s.done:
+			return 0, io.EOF
+		}
+	}
+}
+
+// closeLocked closes the stream without acquiring the mux lock (the
+// caller must hold it).
+func (s *stream) closeLocked() {
+	if s.closed {
+		return
+	}
+	s.closed = true
+	close(s.in)
+	close(s.done)
+	_ = s.mux.writeFrameLocked(Frame{Type: FrameClose, Stream: s.id})
+	delete(s.mux.streams, s.id)
+}
+
+// Close closes the stream, sending a close frame to the peer.
+func (s *stream) Close() error {
+	s.mux.mu.Lock()
+	defer s.mux.mu.Unlock()
+	s.closeLocked()
+	return nil
+}
+
+// Pipe copies bytes between a local net.Conn and a stream until either
+// side closes.
+func Pipe(conn net.Conn, s *stream) {
+	done := make(chan struct{}, 2)
+	go func() {
+		_, _ = io.Copy(s, conn) // local -> remote
+		_ = s.Close()
+		done <- struct{}{}
+	}()
+	go func() {
+		_, _ = io.Copy(conn, s) // remote -> local
+		_ = conn.Close()
+		done <- struct{}{}
+	}()
+	<-done
+}
+
+// randStreamID derives a random stream id; the id only needs to avoid
+// collisions within a short-lived session.
+func randStreamID() uint32 {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return uint32(time.Now().UnixNano())
+	}
+	return binary.BigEndian.Uint32(b[:])
+}
