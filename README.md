@@ -1,4 +1,4 @@
-# wrtunnel v2.0.0
+# wrtunnel v2.0.1
 
 基于 WebRTC 的内网穿透 / 端口转发工具。无需组网、无需公网 IP：内网机器主动连出到一台可访问的
 信令服务器加入受密码保护的「社区」，社区成员之间优先 **P2P 直连**（ICE 打洞，数据端到端加密），
@@ -155,10 +155,10 @@ wrtunnel 的 relay **内建于信令服务器**：P2P 打洞失败时由 server 
 
 ### 情形一：服务器有公网 IP（VPS / 云主机 EIP）
 
-`ash
+```bash
 wrtunnel server --listen :8898 --console-listen 127.0.0.1:8899 --token 你的令牌 \
   --public-ip 203.0.113.10 --relay-udp-port 34790 --config /etc/wrtunnel/server.json
-`
+```
 
 防火墙放行两个口：8898/tcp（信令 + 控制台 API）与 34790/udp（relay 数据面）。
 
@@ -172,15 +172,15 @@ wrtunnel server --listen :8898 --console-listen 127.0.0.1:8899 --token 你的令
 
 改用标准 TURN（如 coturn）承载中继，两端客户端均配置：
 
-`ash
+```bash
 --ice user:pass@turn:turn.example.com:3478
-`
+```
 
 此时 ICE 会优先使用 TURN relay 候选，通常无需触发 wrtunnel 内建桥接。
 
 ### systemd 示例
 
-`ini
+```ini
 [Unit]
 Description=wrtunnel relay server
 After=network.target
@@ -193,13 +193,13 @@ Restart=always
 
 [Install]
 WantedBy=multi-user.target
-`
+```
 
 ### 验证中继通路
 
 两个客户端都加 --force-relay 建立链路，然后访问转发端口：
 
-`ash
+```bash
 # A 机
 wrtunnel client --server ws://公网IP:8898/ws --community c --password p \
   --expose 127.0.0.1:8080 --force-relay
@@ -207,7 +207,7 @@ wrtunnel client --server ws://公网IP:8898/ws --community c --password p \
 wrtunnel tcp --server ws://公网IP:8898/ws --community c --password p \
   --forward 127.0.0.1:9000:A的ID:8080 --force-relay
 curl http://127.0.0.1:9000/    # 应返回 8080 服务内容
-`
+```
 
 服务端状态接口（`/api/status`）里能看到 `"mode":"relay"` 的桥接链路与字节数。
 
@@ -222,7 +222,7 @@ curl http://127.0.0.1:9000/    # 应返回 8080 服务内容
 
 ```powershell
 # 需要 Go 1.21+
-powershell -ExecutionPolicy Bypass -File build-all.ps1 -Version 1.1.0
+powershell -ExecutionPolicy Bypass -File build-all.ps1 -Version 2.0.1
 ```
 
 产物输出到 `dist/`，并自动生成 `SHA256SUMS.txt`。
