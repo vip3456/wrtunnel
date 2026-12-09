@@ -1,0 +1,124 @@
+# wrtunnel 更新日志（CHANGELOG）
+
+所有显著变更记录于此。格式参考 [Keep a Changelog](https://keepachangelog.com/)；
+版本号语义：主版本.功能.修补。架构与完整开发历程见 [DEVELOPMENT.md](DEVELOPMENT.md)。
+
+## [v2.1.0] — 2026-12-10
+
+**主题：参考 RustDesk WebRTC 实现的可靠性加固**
+
+对照精读了 RustDesk 的 `hbb_common/src/webrtc.rs`、`rendezvous_mediator.rs`、
+`port_forward_mux.rs`，按优先级采纳五项改造：
+
+### Added 新增
+
+- **内置默认 STUN 列表**（客户端）：不配置 `--ice` 时自动注入 4 个公共 STUN
+  （cloudflare:3478 / google:19302 / antisip:3478 / nextcloud:443），P2P 开箱即用；
+  `--ice none` 可显式关闭（环回/直连场景）。此前默认零 STUN 会导致 P2P 必然失败、
+  静默降级 relay。
+- **`--ice` 解析告警**：malformed 条目（不支持的 `turns:` 方案、缺认证段等）不再被
+  静默忽略，改为输出 warning——此前"配错一个值，P2P 神秘降级 relay"极难排查。
+- **relay 资源限流**（服务端）：每客户端并发 relay 链路上限 16、全局桥接上限 128、
+  parked 通道上限 128（借鉴 RustDesk AnswererSlot/PunchPool 槽位模式）；
+  超限拒绝并向两端发 relay-fail。此前恶意社区成员可刷桥接耗尽服务端内存。
+- **DataChannel 模式校验**（客户端应答方 + 服务端）：拒绝非有序或带
+  `maxRetransmits`/`maxPacketLifeTime` 的通道——mux 依赖有序可靠传输，不合规通道
+  会静默损坏被转发的 TCP 流。
+
+### Changed 变更
+
+- **Disconnected 不再拆链**：客户端三处与服务端 relay PC 的连接状态回调中，
+  `Disconnected`（ICE consent 短暂中断、Wi-Fi 漫游等瞬态）只记 DEBUG 日志；
+  仅 `Failed`/`Closed` 触发拆链重试。此前健康链路会被瞬态误杀并频繁重建。
+
+### Fixed 修复
+
+- **mux 慢消费者丢帧（严重）**：入站队列满时旧实现直接丢弃数据帧，上游 io.Copy
+  无感知 → 被转发的 TCP 流静默数据损坏。改为阻塞投递（背压代替丢帧），并通过
+  投递移出全局锁外、`done` 关闭信号、消费者死亡主动关流等设计避免死锁。
+  代价：同一 DataChannel 上一条慢流会对其他流产生背压（数据完整性优先）。
+- **mux 负载缓冲区别名 bug（严重，历史遗留）**：`ReadFrame` 返回的 Payload 直接
+  引用 readLoop 复用缓冲区，入队后被下一帧读取覆盖。由新增的序列完整性测试暴露，
+  现投递前复制。旧版本在队列积压时同样受影响。
+- **流关闭时冲刷缓冲数据**：close 帧到达后，已入队的数据帧保证可读完再 EOF。
+
+### 测试
+
+- 新增 8 项针对性测试：mux 不丢帧/序列完整性/关闭冲刷、relay 每客户端与全局限流、
+  iceServers 默认注入/`none` 关闭/malformed 告警；e2e 测试改用 `--ice none` 保持密闭。
+- 全量回归（5 测试包）+ gofmt/vet 全绿；11 平台重建；
+- 进程级冒烟 9/9（含默认 STUN 下真实 srflx 候选验证、`--ice none`、非法 `--ice` 告警）。
+
+### 不采纳项（分析后放弃）
+
+- 关闭 SCTP 拥塞控制（wrtunnel 转发通用 TCP 流、无应用层重传，保留默认 CC 正确）；
+- RustDesk 完整 credit 窗口（保留阻塞背压，内存开销更低；如需消除跨流队头阻塞，
+  作为后续候选方向）；
+- KCP 多传输竞争、webrtc-rs 特有 bug 规避（pion 无对应问题）。
+
+## [v2.0.1] — 2026-12-09
+
+### Added
+
+- 全量测试体系：19 项真实进程级 + 17 项单元/集成，覆盖参数错误路径、P2P/relay、
+  配置形态（BOM/环境变量）、双端面板对账、纯 IPv6 全链路、重连与社区持久化恢复。
+
+### Changed
+
+- 源码整理：删除死代码（link.retried、无消费者的 failedCh/onceFailed、
+  无调用方的 mux.WriteFrameSafe、第 4 处重复 ID 生成器等）；usage 文案同步 v2 语义。
+- README 代码围栏损坏修复。
+
+## [v2.0.0] — 2026-12-09
+
+### Added
+
+- **命令大幅简化**：`--config` JSON 配置文件、`WRTUNNEL_SERVER/COMMUNITY/PASSWORD/CONFIG`
+  环境变量、`--forward 9000:8080` 短格式（自动发现对端）、配置优先级
+  命令行 > 环境变量 > 配置文件（兼容 UTF-8 BOM）。
+
+### Fixed
+
+- 两遍全量审查驱动的 6 项并发/资源修复：服务端新成员入会消息队列满阻塞、
+  握手早期失败路径不关 ws、mux 写路径队头阻塞、不可识别消息静默丢弃、
+  随机 ID 生成器收敛等。
+
+## [v1.4.0] — 2026-12-09
+
+### Added
+
+- relay 公网部署：`--relay-udp-port`（固定 UDP 端口简化防火墙放行）、
+  `--public-ip`（NAT 1:1 映射公告）；部署文档 + systemd 单元。
+
+## [v1.3.0] — 2026-12-09
+
+### Added
+
+- 客户端只读面板：`--web-listen`（仅回环），链路模式/双向字节/事件日志。
+
+## [v1.2.0] — 2026-12-09
+
+### Added
+
+- `--auto-create`：社区不存在时自动创建并立即重连（v2.0 起默认开启）。
+
+## [v1.1.x] — 2026-12-09
+
+### Added
+
+- 三级日志（默认 INFO / `--verbose` DEBUG / `--quiet`）、每连接流量摘要。
+
+### Fixed
+
+- 修复暴露端本地 TCP 连接泄漏（半开连接）；
+- `websocket: bad handshake` 场景化诊断（4 种场景 4 种指引）+ 指数退避重连。
+
+## [v1.0.0] — 2026-12-09
+
+### Added
+
+- 初始实现：信令服务器（社区密码保护 + AES-256-GCM 端到端加密信令）、
+  P2P 优先 + 服务端内建 relay 兜底、11 字节帧头 mux 多路复用、
+  服务端 Web 控制台、防 glare 确定性发起、15 项测试、11 平台二进制。
+
+> AI生成
