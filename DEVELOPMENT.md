@@ -365,6 +365,20 @@ io.Copy 默认 32KB 缓冲 > 16KB 帧上限，接收端 readLoop 缓冲不足 �
 - **验证**：新增 7 项回归测试（`fallback_v225_test.go`）；5 包 `-count=2` 全绿 +
   冒烟 6/6；全链路在公网双 NAT 场景实测（`-ice none` 强制 P2P 必败验证自动回退）。
 
+### v2.2.6：多访问端连接隔离修复（公网实测发现）
+
+- **现象**：多个访问端共享一个提供端时，任一访问端主动断开，其余访问端的连接同时中断；
+  提供端状态显示 down、访问端仍显示 relay，实际链路已断；
+- **根因**：服务端 relay PC 状态回调（Failed/Closed）调 `removeRelayLink(clientID)` 拆掉
+  该客户端**全部** relay links——提供端服务 N 个访问端时，一个访问端离开使其一条 relay
+  PC 死亡，回调把其余 N-1 个访问端的桥连带拆除；
+- **修复**：回调只拆失败 PC 自己那条（`dropRelayLink(clientID, peer)`），删除过度拆除函数；
+- **教训**：回调闭包的作用域必须与事件主体一致——PC 级事件只能触发 PC 级拆除；
+  "按客户端批量拆除"只应在客户端整体离线（removeClient）时发生。回环单访客场景测不出
+  多访客隔离，确定性回归用 PC 失败回调直接驱动；
+- **验证**：`TestRelayLinkFailureIsolation`（signal 包确定性复现，修复前失败/修复后通过）+
+  `multi_visitor_test.go` 多访客 e2e（断开隔离、中途加入隔离）；公网 2 访客实测。
+
 ## 9. 已知限制与未验证项（如实声明）
 
 - **race detector 未运行**：本机（云电脑）无 C 工具链，并发正确性靠人工多遍审查 + 行为测试保障；
@@ -401,6 +415,7 @@ io.Copy 默认 32KB 缓冲 > 16KB 帧上限，接收端 readLoop 缓冲不足 �
 | v2.2.3 | 回归修复 | 流控门生产失效修复（dcCounter 转发）、服务端 bye/桥双启动/锁一致性/UDP 串服务等 9 项 + 9 项回归测试 |
 | v2.2.4 | 生产 bug | relay 候选缺 Peer 字段致跨 NAT relay 全断（公网抓包定位），补字段 + 回归测试 |
 | v2.2.5 | 回退修复 | P2P→relay 自动回退永不生效修复（claimRelay 接管 + noteFailureIfCurrent stale 守卫 + 通道归属校验），7 项回归测试 |
+| v2.2.6 | 隔离修复 | 多访问端共享提供端：一个访问端断开不再连带拆除其他访问端的桥（removeRelayLink 过度拆除），确定性回归 + 多访客 e2e |
 
 ## 11. 后续候选方向
 

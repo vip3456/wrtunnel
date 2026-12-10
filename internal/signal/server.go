@@ -1015,7 +1015,12 @@ func (s *Server) newRelayPeerConnection(cc *clientConn, peer string) (*webrtc.Pe
 		switch state {
 		case webrtc.PeerConnectionStateFailed,
 			webrtc.PeerConnectionStateClosed:
-			s.removeRelayLink(cc.id)
+			// ONLY the link of this peer connection may be dropped. A
+			// relay client (e.g. the expose side serving several
+			// visitors) holds one relay link per peer; tearing them all
+			// when one visitor's connection died killed every other
+			// visitor's bridge (multi-visitor cross-teardown, v2.2.6).
+			s.dropRelayLink(cc.id, peer)
 		case webrtc.PeerConnectionStateDisconnected:
 			s.logDebug("relay: pc for %s disconnected (transient); keeping link", cc.id)
 		}
@@ -1050,24 +1055,6 @@ func (s *Server) newRelayPeerConnection(cc *clientConn, peer string) (*webrtc.Pe
 		}()
 	})
 	return pc, nil
-}
-
-func (s *Server) removeRelayLink(clientID string) {
-	s.mu.Lock()
-	rc := s.relays[clientID]
-	s.mu.Unlock()
-	if rc == nil {
-		return
-	}
-	rc.mu.Lock()
-	peers := make([]string, 0, len(rc.links))
-	for peer := range rc.links {
-		peers = append(peers, peer)
-	}
-	rc.mu.Unlock()
-	for _, peer := range peers {
-		s.dropRelayLink(clientID, peer)
-	}
 }
 
 func (s *Server) dropRelayLink(clientID, peer string) {

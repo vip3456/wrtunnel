@@ -3,6 +3,29 @@
 所有显著变更记录于此。格式参考 [Keep a Changelog](https://keepachangelog.com/)；
 版本号语义：主版本.功能.修补。架构与完整开发历程见 [DEVELOPMENT.md](DEVELOPMENT.md)。
 
+## [v2.2.6] — 2026-12-10
+
+**主题：修复多访问端共享一个提供端时，一个访问端断开殃及其他连接（公网实测发现）**
+
+### Fixed 修复（严重）
+
+- **一个 relay 连接失败拆掉同客户端的全部 relay links**：服务端 `newRelayPeerConnection`
+  的连接状态回调在 Failed/Closed 时调用 `removeRelayLink(clientID)`——该函数遍历并拆除
+  该客户端的**所有** relay links 与桥。多访问端场景（一个 expose 端服务多个访问端）：
+  任一访问端断开 → 服务端关闭该对的桥 → 提供端为它建的 relay PC 死亡 → 回调
+  `removeRelayLink(提供端)` → **提供端名下全部 relay links（其他访问端的桥）被连带拆除**。
+  表现为：一个访问端主动断开，其余访问端连接同时中断；提供端链路状态显示 down、
+  访问端仍显示 relay（实际已断）。修复：回调只拆失败 PC 自己的那条链路
+  （`dropRelayLink(clientID, peer)`），删除 `removeRelayLink`；
+- 新增确定性回归测试 `TestRelayLinkFailureIsolation`（signal 包，直接驱动 PC 失败回调
+  验证邻路隔离）；新增多访客 e2e 回归（`multi_visitor_test.go`：断开 v1 后 v2 流不受
+  影响、第二个访客中途加入不打扰第一个）。
+
+### 验证
+
+- gofmt/vet 干净；5 包全量回归 + `-count=2` 双跑全绿；冒烟 6/6。公网多访客场景实测
+  （见发布说明）。
+
 ## [v2.2.5] — 2026-12-10
 
 **主题：修复不加 `-force-relay` 时 P2P→relay 自动回退永不生效（公网实测发现）**
