@@ -312,12 +312,20 @@ func TestEndToEndUDP(t *testing.T) {
 				t.Fatal("visitor never learned about the exposé peer")
 			}
 
-			fwdPort := 19711
-			if forceRelay {
-				fwdPort = 19712
+			// pick a free UDP forward port: fixed ports would collide
+			// when the test runs twice in one process (-count=2), since
+			// a leaked listener is only closed when its ctx is canceled
+			fwdLn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
 			}
+			fwdPort := fwdLn.LocalAddr().(*net.UDPAddr).Port
+			_ = fwdLn.Close()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
 			go func() {
-				_ = visitor.ServeUDPForward(context.Background(), tunnel.ForwardSpec{
+				_ = visitor.ServeUDPForward(ctx, tunnel.ForwardSpec{
 					Listen:  fmt.Sprintf("127.0.0.1:%d", fwdPort),
 					Peer:    "auto",
 					Service: uint16(service),

@@ -116,9 +116,17 @@ type clientConn struct {
 	ws          *websocket.Conn
 	out         chan []byte
 	closeCh     chan struct{}
+	closeOnce   sync.Once
 	services    []string
 	servicesUDP []string
 	since       time.Time
+}
+
+// close signals the write loop once; a client that sends bye twice (or
+// races it against a community deletion) must not panic the server on
+// a double close of the channel.
+func (cc *clientConn) close() {
+	cc.closeOnce.Do(func() { close(cc.closeCh) })
 }
 
 type relayLink struct {
@@ -138,6 +146,7 @@ type bridge struct {
 	da, db    io.ReadWriteCloser
 	since     time.Time
 	closed    atomic.Bool
+	started   atomic.Bool // guards against double io.Copy startup (see startBridge)
 	bytesUp   atomic.Uint64
 	bytesDown atomic.Uint64
 }
@@ -249,7 +258,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/config", s.handleConfigAPI)
 	mux.HandleFunc("/api/status", s.handleStatus)
 	mux.HandleFunc("/api/events", s.handleEvents)
-	mux.Handle("/", console.New(s, s.consoleToken()))
+	mux.Handle("/", console.New(s))
 	return mux
 }
 
@@ -466,6 +475,13 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
+	if _, alive := s.communities[community]; !alive {
+		// the community was deleted between the initial auth check and
+		// this registration: do not resurrect it
+		s.mu.Unlock()
+		_ = ws.Close()
+		return
+	}
 	if s.conns[community] == nil {
 		s.conns[community] = make(map[string]*clientConn)
 	}
@@ -564,6 +580,26 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) expireStaleBridges(now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	timeout := s.relayTimeout()
+	var dead []string
+	// a bridge entry whose channels never fully paired holds a slot in
+	// the global cap forever: nothing else closes it (no io.Copy is
+	// running), so the janitor reclaims it after the relay timeout
+	for _, bridges := range []map[string]*bridge{s.bridges, s.bridgesUDP} {
+		for key, b := range bridges {
+			if (b.da == nil || b.db == nil) && now.Sub(b.since) > timeout {
+				dead = append(dead, key)
+			}
+		}
+	}
+	for _, key := range dead {
+		s.closeBridgeLocked(key)
+	}
+}
+
 func (s *Server) memberConn(community, id string) *clientConn {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -591,12 +627,14 @@ func (s *Server) removeClient(cc *clientConn) {
 	if rc := s.relays[cc.id]; rc != nil {
 		rc.mu.Lock()
 		for peer, l := range rc.links {
-			_ = l.pc.Close()
-			// fail the bridge for this peer
-			if b, ok := s.bridges[bridgeKey(cc.id, peer)]; ok {
-				s.closeBridgeLocked(bridgeKey(cc.id, peer))
-				_ = b
+			if l.pc != nil {
+				_ = l.pc.Close()
 			}
+			// fail the bridge for this peer unconditionally: the gate on
+			// s.bridges here previously leaked live UDP bridges (and
+			// parked channels) whenever the TCP bridge had already ended
+			// but the UDP bridge of the same link was still up
+			s.closeBridgeLocked(bridgeKey(cc.id, peer))
 		}
 		rc.links = make(map[string]*relayLink)
 		rc.mu.Unlock()
@@ -645,7 +683,7 @@ func (s *Server) handleClientMessage(cc *clientConn, data []byte) {
 		case wire.CtrlRelayOk:
 			s.handleRelayOk(cc, ctrl)
 		case wire.CtrlBye:
-			close(cc.closeCh)
+			cc.close()
 		}
 		return
 	}
@@ -1111,8 +1149,17 @@ func (s *Server) startBridge(key string, isUDP bool) {
 		bridges = s.bridgesUDP
 	}
 	b, ok := bridges[key]
+	if ok && (b.da == nil || b.db == nil) {
+		ok = false
+	}
+	// the pairing check in onRelayChannelOpen runs outside the lock, so
+	// both channel callbacks can observe the completed pair and race
+	// into here; a second start would duplicate every byte four ways
+	if ok && !b.started.CompareAndSwap(false, true) {
+		ok = false
+	}
 	s.mu.Unlock()
-	if !ok || b.da == nil || b.db == nil {
+	if !ok {
 		return
 	}
 	kind := "tcp"
@@ -1205,6 +1252,8 @@ func (s *Server) janitor() {
 				}
 			}
 			s.mu.Unlock()
+			// takes s.mu itself; must run outside the lock above
+			s.expireStaleBridges(now)
 		}
 	}
 }

@@ -322,6 +322,20 @@ io.Copy 默认 32KB 缓冲 > 16KB 帧上限，接收端 readLoop 缓冲不足 �
 - **验证**：6 项新单测（降级/高水位阻塞/滞回带不放行/无回调轮询兜底/关闭立即唤醒/控制帧跳闸）
   + 全量回归 + 冒烟 6/6 + 基准两轮（P2P 上传 9.7→20.4/22.1 MB/s，relay 双向 +30%~100%，无回归）。
 
+### v2.2.3：两遍全量审查（9 项修复，含 v2.2.2 回归）
+
+- **回归**：v2.2.2 流控门因 `dcCounter` 包装隐藏接口而生产失效 → 包装器转发 bufferedAmount
+  控制面（新增穿透回归测试）。教训：接口断言类功能必须有穿过真实包装链的测试；
+- **竞态**：server 双 bye panic（sync.Once）、relay 桥双启动（started CAS）、mux.Open ID 分配、
+  link.pc/mode/lastP2P 锁一致性（统一 l.mu，锁序 t.mu→l.mu）、answer 失败残留半初始化 PC
+  （failAnswer 清理）、startRelay 错误路径统一 dropLink；
+- **功能**：UDP 会话键加监听器维度，修复同源端口跨 listening 串服务；
+- **泄漏**：removeClient 无条件拆桥（UDP 桥/parked）、janitor 回收超期未配齐桥
+  （此前可耗尽 128 全局上限）、删社区连接不可复活、重复 open 拒绝、陈旧 open 通道关闭、
+  nil pc 判空；
+- 测试：新增 9 项回归；修正 TestEndToEndUDP 固定端口与 TestStatusAPI 注册竞态两处测试自身问题；
+- 验证：gofmt/vet 干净、5 包全量回归 + `-count=2` 双跑全绿、冒烟 6/6。
+
 ## 9. 已知限制与未验证项（如实声明）
 
 - **race detector 未运行**：本机（云电脑）无 C 工具链，并发正确性靠人工多遍审查 + 行为测试保障；
@@ -355,6 +369,7 @@ io.Copy 默认 32KB 缓冲 > 16KB 帧上限，接收端 readLoop 缓冲不足 �
 | v2.2.0 | rtctunnel 借鉴 | UDP 转发（不可靠 DC + 会话层）、mux 大帧 bug 修复、吞吐基准脚本、3.0 独立信令密钥设计定型 |
 | v2.2.1 | 全量审查 | mux 小缓冲丢尾、离线资源泄漏、重连 goroutine 泄漏、服务端 parked/重复行/UDP 桥三处 |
 | v2.2.2 | wb 借鉴 | SCTP 发送队列流控门（1 MiB 高/低水位滞回，P2P 上传 9.7→20+ MB/s）+ 6 项流控单测 |
+| v2.2.3 | 回归修复 | 流控门生产失效修复（dcCounter 转发）、服务端 bye/桥双启动/锁一致性/UDP 串服务等 9 项 + 9 项回归测试 |
 
 ## 11. 后续候选方向
 

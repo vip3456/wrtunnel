@@ -65,7 +65,7 @@ type Stats interface {
 
 // New returns an http.Handler serving the console UI. API routes are
 // served by the signaler itself; this handler only serves the page.
-func New(stats Stats, token string) http.Handler {
+func New(stats Stats) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" && r.URL.Path != "/index.html" {
 			http.NotFound(w, r)

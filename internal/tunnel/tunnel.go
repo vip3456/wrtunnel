@@ -160,10 +160,19 @@ func (t *Tunnel) scheduleRetry(peer string) {
 	go func() {
 		time.Sleep(retryAfterFailure)
 		l := t.linkFor(peer)
-		if l == nil || l.mode != "down" {
+		if l == nil {
 			return
 		}
-		if !t.cfg.ForceRelay && time.Since(l.lastP2P) > p2pRetryInterval {
+		// l.mode/l.lastP2P are guarded by l.mu everywhere else; the
+		// unlocked reads here raced with noteFailure/startP2P
+		l.mu.Lock()
+		down := l.mode == "down"
+		sinceP2P := time.Since(l.lastP2P)
+		l.mu.Unlock()
+		if !down {
+			return
+		}
+		if !t.cfg.ForceRelay && sinceP2P > p2pRetryInterval {
 			t.startP2P(peer)
 			return
 		}
@@ -723,23 +732,28 @@ func (t *Tunnel) startP2P(peer string) {
 		return
 	}
 
-	// claim the link under the lock so concurrent calls cannot replace
-	// a link whose peer connection is mid-establishment
+	// claim the link under the tunnel lock, but check and set l.pc
+	// under the link lock: noteFailure/shutdownLocked mutate l.pc under
+	// l.mu, so touching it under t.mu alone is a data race
 	t.mu.Lock()
-	if existing, ok := t.links[peer]; ok && existing.pc != nil {
-		t.mu.Unlock()
-		_ = pc.Close()
-		return
-	}
 	l, ok := t.links[peer]
 	if !ok {
 		l = t.newLink(peer)
 		l.onFailure = func() { t.scheduleRetry(peer) }
 		t.links[peer] = l
 	}
-	l.lastP2P = time.Now()
-	l.pc = pc
+	l.mu.Lock()
+	busy := l.pc != nil
+	if !busy {
+		l.lastP2P = time.Now()
+		l.pc = pc
+	}
+	l.mu.Unlock()
 	t.mu.Unlock()
+	if busy {
+		_ = pc.Close()
+		return
+	}
 
 	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
 		if c == nil {
@@ -820,7 +834,14 @@ func (t *Tunnel) startP2P(peer string) {
 
 	// escalate to relay if direct connectivity does not establish
 	time.AfterFunc(t.cfg.P2PTimeout, func() {
-		if l := t.linkFor(peer); l != nil && l.mode == "down" {
+		l := t.linkFor(peer)
+		if l == nil {
+			return
+		}
+		l.mu.Lock()
+		down := l.mode == "down"
+		l.mu.Unlock()
+		if down {
 			t.cfg.logf("no P2P with %s after %s; requesting relay", peer, t.cfg.P2PTimeout)
 			t.requestRelay(peer)
 		}
@@ -837,15 +858,41 @@ func (t *Tunnel) onOffer(peer string, payload []byte) {
 	}
 	t.mu.Unlock()
 
+	// claim the answerer slot under l.mu: l.pc is mutated under l.mu
+	// everywhere (noteFailure, startP2P), so reading it here without
+	// the lock raced with them; the double check also keeps two
+	// concurrent duplicate offers from leaking a peer connection
+	l.mu.Lock()
 	if l.pc != nil {
+		l.mu.Unlock()
 		// already have a connection; ignore a duplicate offer
 		return
 	}
+	l.mu.Unlock()
 	pc, err := t.api.NewPeerConnection(webrtc.Configuration{ICEServers: t.iceServers()})
 	if err != nil {
 		return
 	}
+	l.mu.Lock()
+	if l.pc != nil {
+		l.mu.Unlock()
+		_ = pc.Close()
+		return
+	}
 	l.pc = pc
+	l.mu.Unlock()
+	// a failed answer attempt must not leave a half-initialized pc
+	// behind: it would block every future offer for this peer and the
+	// link would sit "down" forever (no ICE runs, so no failure
+	// callback ever fires)
+	failAnswer := func() {
+		l.mu.Lock()
+		if l.pc == pc {
+			_ = pc.Close()
+			l.pc = nil
+		}
+		l.mu.Unlock()
+	}
 
 	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
 		if c == nil {
@@ -909,10 +956,12 @@ func (t *Tunnel) onOffer(peer string, payload []byte) {
 
 	var offer webrtc.SessionDescription
 	if err := json.Unmarshal(payload, &offer); err != nil {
+		failAnswer()
 		return
 	}
 	if err := pc.SetRemoteDescription(offer); err != nil {
 		t.cfg.dbgf("p2p %s: remote offer: %v", peer, err)
+		failAnswer()
 		return
 	}
 	t.cfg.dbgf("p2p %s: answering offer", peer)
@@ -920,9 +969,11 @@ func (t *Tunnel) onOffer(peer string, payload []byte) {
 
 	answer, err := pc.CreateAnswer(nil)
 	if err != nil {
+		failAnswer()
 		return
 	}
 	if err := pc.SetLocalDescription(answer); err != nil {
+		failAnswer()
 		return
 	}
 	apayload, _ := json.Marshal(answer)
@@ -983,23 +1034,26 @@ func (t *Tunnel) startRelay(peer string) {
 		return
 	}
 
-	// claim the link under the lock so concurrent calls cannot replace
-	// a link whose peer connection is mid-establishment; a link without
-	// a pc is stale (fully failed) and gets replaced
+	// claim the link under the tunnel lock; l.pc itself is checked and
+	// set under the link lock (see startP2P)
 	t.mu.Lock()
-	if existing, ok := t.links[peer]; ok && existing.pc != nil {
-		t.mu.Unlock()
-		_ = pc.Close()
-		return
-	}
 	l, ok := t.links[peer]
 	if !ok {
 		l = t.newLink(peer)
 		l.onFailure = func() { t.scheduleRetry(peer) }
 		t.links[peer] = l
 	}
-	l.pc = pc
+	l.mu.Lock()
+	busy := l.pc != nil
+	if !busy {
+		l.pc = pc
+	}
+	l.mu.Unlock()
 	t.mu.Unlock()
+	if busy {
+		_ = pc.Close()
+		return
+	}
 
 	t.cfg.logf("opening relay channel to server for %s", peer)
 	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
@@ -1025,6 +1079,7 @@ func (t *Tunnel) startRelay(peer string) {
 
 	dc, err := pc.CreateDataChannel("relay:"+peer, nil)
 	if err != nil {
+		t.dropLink(peer, err)
 		return
 	}
 	dc.OnOpen(func() {
@@ -1045,6 +1100,7 @@ func (t *Tunnel) startRelay(peer string) {
 		MaxRetransmits: &noRetransmit,
 	})
 	if err != nil {
+		t.dropLink(peer, err)
 		return
 	}
 	udc.OnOpen(func() {
@@ -1058,9 +1114,11 @@ func (t *Tunnel) startRelay(peer string) {
 
 	offer, err := pc.CreateOffer(nil)
 	if err != nil {
+		t.dropLink(peer, err)
 		return
 	}
 	if err := pc.SetLocalDescription(offer); err != nil {
+		t.dropLink(peer, err)
 		return
 	}
 	payload, _ := json.Marshal(offer)
@@ -1072,12 +1130,15 @@ func (t *Tunnel) startRelay(peer string) {
 func (l *link) activate(mode string, dc io.ReadWriteCloser, opener mux.OpenOpener) {
 	l.mu.Lock()
 	if l.mode != "down" {
-		// already active (or transitioning); ignore a stale open
+		// already active (or transitioning); ignore a stale open and
+		// close the abandoned channel so it does not linger open until
+		// the peer connection is garbage-collected
 		l.mu.Unlock()
+		_ = dc.Close()
 		return
 	}
 	l.mode = mode
-	l.dc = &dcCounter{inner: dc, up: &l.bytesUp, down: &l.bytesDown}
+	l.dc = newDCCounter(dc, &l.bytesUp, &l.bytesDown)
 	l.activatedAt = time.Now()
 	l.mux = mux.New(l.dc, opener)
 	l.mu.Unlock()
@@ -1088,10 +1149,37 @@ func (l *link) activate(mode string, dc io.ReadWriteCloser, opener mux.OpenOpene
 	l.once.Do(func() { close(l.openCh) })
 }
 
-// dcCounter counts bytes flowing over a data channel per link.
+// dcCounter counts bytes flowing over a data channel per link. It also
+// forwards the bufferedAmount control surface of the underlying pion
+// channel: without the forwarding, the mux flow gate (v2.2.2) would see
+// only an io.ReadWriteCloser and silently degrade to no flow control in
+// production (the mux tests passed because they bypass this wrapper).
 type dcCounter struct {
-	inner    io.ReadWriteCloser
-	up, down *int64
+	inner io.ReadWriteCloser
+	up    *int64
+	down  *int64
+
+	baRep bufferedAmountReporter // nil when unsupported
+	baCtl bufferedAmountController
+}
+
+// bufferedAmountReporter/controller mirror the pion detached-channel
+// surface (structurally typed, so the tunnel package does not import
+// pion's datachannel package).
+type bufferedAmountReporter interface {
+	BufferedAmount() uint64
+}
+
+type bufferedAmountController interface {
+	SetBufferedAmountLowThreshold(th uint64)
+	OnBufferedAmountLow(f func())
+}
+
+func newDCCounter(inner io.ReadWriteCloser, up, down *int64) *dcCounter {
+	c := &dcCounter{inner: inner, up: up, down: down}
+	c.baRep, _ = inner.(bufferedAmountReporter)
+	c.baCtl, _ = inner.(bufferedAmountController)
+	return c
 }
 
 func (c *dcCounter) Read(p []byte) (int, error) {
@@ -1111,6 +1199,31 @@ func (c *dcCounter) Write(p []byte) (int, error) {
 }
 
 func (c *dcCounter) Close() error { return c.inner.Close() }
+
+// hasBufferedAmountSurface reports whether the wrapped channel actually
+// supports bufferedAmount flow control.
+func (c *dcCounter) hasBufferedAmountSurface() bool {
+	return c.baRep != nil && c.baCtl != nil
+}
+
+func (c *dcCounter) BufferedAmount() uint64 {
+	if c.baRep != nil {
+		return c.baRep.BufferedAmount()
+	}
+	return 0
+}
+
+func (c *dcCounter) SetBufferedAmountLowThreshold(th uint64) {
+	if c.baCtl != nil {
+		c.baCtl.SetBufferedAmountLowThreshold(th)
+	}
+}
+
+func (c *dcCounter) OnBufferedAmountLow(f func()) {
+	if c.baCtl != nil {
+		c.baCtl.OnBufferedAmountLow(f)
+	}
+}
 
 // noteFailure marks the link down and schedules a retry.
 func (l *link) noteFailure() {

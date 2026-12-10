@@ -124,7 +124,11 @@ func runServer(args []string) {
 	}
 	if cfg.Token == "" && isLoopback(cfg.ConsoleListen) {
 		cfg.Token = wire.RandomID(16)
-		fmt.Fprintf(os.Stderr, "console token (also saved in %s): %s\n", *configPath, cfg.Token)
+		if *configPath != "" {
+			fmt.Fprintf(os.Stderr, "console token (also saved in %s): %s\n", *configPath, cfg.Token)
+		} else {
+			fmt.Fprintf(os.Stderr, "console token: %s\n", cfg.Token)
+		}
 	}
 
 	srv := signal.New(cfg, Version)
@@ -409,7 +413,10 @@ func isLoopback(addr string) bool {
 	if err != nil {
 		return false
 	}
-	return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == ""
+	// an empty host means listening on all interfaces (e.g. ":8899"),
+	// which is not loopback: requiring an explicit token there avoids
+	// silently treating a public bind as a trusted one
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
 }
 
 // envOr returns the WRTUNNEL_* environment variable value, or fallback

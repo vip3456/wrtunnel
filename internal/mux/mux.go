@@ -171,6 +171,12 @@ func (m *Mux) handle(f Frame) {
 		switch f.Type {
 		case FrameOpen:
 			if m.opener != nil {
+				// a duplicate open for a live stream would overwrite the
+				// map entry and orphan the old stream: reject instead
+				if _, dup := m.streams[f.Stream]; dup {
+					m.writeFrameLocked(Frame{Type: FrameClose, Stream: f.Stream})
+					return
+				}
 				conn := m.opener(f.Stream, f.Service)
 				if conn == nil {
 					m.writeFrameLocked(Frame{Type: FrameClose, Stream: f.Stream})
@@ -223,23 +229,29 @@ func (m *Mux) isClosed() bool {
 	return m.closed
 }
 
+// FlowGateActive reports whether SCTP send-queue flow control is
+// attached to the underlying channel (diagnostics and tests).
+func (m *Mux) FlowGateActive() bool {
+	return m.gate != nil
+}
+
 // Open opens a new outbound stream for the given service port and
 // returns it. The returned stream implements io.ReadWriteCloser.
 func (m *Mux) Open(service uint16) (*stream, error) {
-	var id uint32
-	for {
-		id = randStreamID()
-		m.mu.Lock()
-		if _, ok := m.streams[id]; !ok {
-			m.mu.Unlock()
-			break
-		}
-		m.mu.Unlock()
-	}
+	// pick and register the id under a single lock hold: releasing the
+	// lock between the collision check and the registration let two
+	// concurrent Opens race into the same id
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
 		return nil, net.ErrClosed
+	}
+	var id uint32
+	for {
+		id = randStreamID()
+		if _, ok := m.streams[id]; !ok {
+			break
+		}
 	}
 	s := newStream(m, id, nil)
 	m.streams[id] = s

@@ -3,6 +3,57 @@
 所有显著变更记录于此。格式参考 [Keep a Changelog](https://keepachangelog.com/)；
 版本号语义：主版本.功能.修补。架构与完整开发历程见 [DEVELOPMENT.md](DEVELOPMENT.md)。
 
+## [v2.2.3] — 2026-12-10
+
+**主题：两遍全量源码审查修复（含 v2.2.2 流控门失效回归）**
+
+### Fixed 修复（严重）
+
+- **v2.2.2 流控门生产路径失效（回归）**：`link.activate` 把 detached 通道包进字节计数器
+  `dcCounter` 后才传给 `mux.New`，而 `dcCounter` 未实现 `BufferedAmount` 接口——流控门断言
+  失败永远降级为空，v2.2.2 的 SCTP 队列流控在真实链路上实为死代码（mux 单测直连假通道，
+  未覆盖包装路径）。修复：`dcCounter` 探测并转发 bufferedAmount 控制面，新增回归测试。
+
+### Fixed 修复（正确性 / 竞态）
+
+- **服务端 bye 双次触发 panic**：客户端连发两个 bye（或与删社区竞态）时 `close(cc.closeCh)`
+  二次关闭 panic。改为 `sync.Once`；
+- **relay 桥双重启动**：配对完成检查在锁外，两侧通道回调可能同时启动两份 `io.Copy`，
+  数据四路复制损坏。`bridge` 增加 `started` 原子标志（CAS 单启动）；
+- **`mux.Open` 流 ID 竞态**：碰撞检查与注册之间释放过锁，并发 Open 可拿到同一 ID。
+  改为单次持锁完成分配与注册；
+- **`link.pc`/`mode`/`lastP2P` 无锁读写**：`onOffer` 完全无锁读写 pc；`startP2P`/`startRelay`
+  与 `noteFailure`/`shutdownLocked` 用了不同锁；`scheduleRetry` 与 P2P 超时回调裸读。
+  统一为 `l.mu` 保护（锁序固定 t.mu→l.mu）；
+- **answer 失败残留半初始化 PC**：`SetRemoteDescription`/`CreateAnswer` 等失败后 `l.pc`
+  滞留，后续 offer 全被忽略、链路永久 down（无 ICE 即无失败回调）。新增 `failAnswer()`
+  清理；`startRelay` 错误路径统一 `dropLink`；
+- **UDP 会话串服务**：绑定键只含客户端地址，同一源端口发往不同 `--forward-udp` 监听时
+  数据报被路由到错误服务。键改为 监听器+地址。
+
+### Fixed 修复（资源泄漏 / 健壮性）
+
+- **客户端离线漏拆 UDP 桥**：`removeClient` 仅在 TCP 桥存在时调 `closeBridgeLocked`；
+  改为无条件（TCP/UDP 两张桥表与 parked 通道统一回收）；
+- **半配对桥永久占用全局配额**：`relay-ok` 创建但通道始终未配齐的桥无人回收，可耗尽
+  128 全局上限。janitor 新增回收超过 relayTimeout 的未配齐桥（完整桥不受影响）；
+- **已删除社区可被连接复活**：注册前复查社区存在性；
+- **重复 open 帧覆盖活流**：同流 ID 的第二个 open 帧改为回 close 帧拒绝，不再覆盖注册表；
+- **陈旧 open 通道泄漏**：`activate` 忽略过期通道时关闭它；
+- `removeClient` 对 nil pc 判空（`-count=2` 双跑实测抓到的存量 panic）；
+- console.New 移除未使用参数；`isLoopback` 不再把空 host（绑定所有接口）视为 loopback。
+
+### Tests 测试
+
+- 新增 3 个回归测试文件（9 项）：流控门穿透包装生效/无控制面降级、重复 open 拒绝、
+  双 bye 不 panic、半配对桥过期回收；
+- 修正两处测试自身问题：`TestEndToEndUDP` 固定端口 + 未取消 context 导致 -count=2 必挂
+  （改动态端口）；`TestStatusAPI` 注册竞态（加等待循环）。
+
+### 验证
+
+- gofmt/vet 干净；5 个测试包全量回归全绿（含 `-count=2` 双跑）；进程级冒烟 6/6。
+
 ## [v2.2.2] — 2026-12-10
 
 **主题：借鉴 whitelist-bypass 的 SCTP 发送队列流控（DCFlowGate）**

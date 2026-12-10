@@ -240,15 +240,9 @@ func TestStatusAPI(t *testing.T) {
 	createCommunity(t, hs, "home", "pw")
 	dialWS(t, hs, "home", "pw", "clientA")
 
-	// without token (none configured) status is open
-	resp, err := http.Get(hs.URL + "/api/status")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status: %s", resp.Status)
-	}
+	// without token (none configured) status is open; wait for the
+	// introduction to be processed (registration is asynchronous from
+	// the dialer's point of view)
 	var st struct {
 		Communities []struct {
 			ID string `json:"id"`
@@ -257,8 +251,21 @@ func TestStatusAPI(t *testing.T) {
 			ID string `json:"id"`
 		} `json:"clients"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
-		t.Fatal(err)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		resp, err := http.Get(hs.URL + "/api/status")
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = json.NewDecoder(resp.Body).Decode(&st)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(st.Clients) >= 1 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 	if len(st.Communities) != 1 || len(st.Clients) != 1 {
 		t.Fatalf("status: %+v", st)

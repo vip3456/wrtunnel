@@ -132,7 +132,12 @@ func (u *udpLayer) openSession(ln *net.UDPConn, addr *net.UDPAddr, service uint1
 		u.mu.Unlock()
 		return nil, net.ErrClosed
 	}
-	if existing, ok := u.byClient[addr.String()]; ok {
+	// the binding key must include the listener (and therefore the
+	// target service): one client socket can send to several local
+	// forward listeners, and keying by address alone routed datagrams
+	// to whichever service happened to create the first session
+	key := fmt.Sprintf("%p|%s", ln, addr)
+	if existing, ok := u.byClient[key]; ok {
 		existing.last.Store(time.Now().UnixNano())
 		u.mu.Unlock()
 		return existing, nil
@@ -141,7 +146,7 @@ func (u *udpLayer) openSession(ln *net.UDPConn, addr *net.UDPAddr, service uint1
 		id:     randSessionID(),
 		ln:     ln,
 		addr:   addr,
-		byAddr: addr.String(),
+		byAddr: key,
 	}
 	s.last.Store(time.Now().UnixNano())
 	u.sessions[s.id] = s
