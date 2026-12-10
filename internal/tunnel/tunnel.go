@@ -107,6 +107,8 @@ type link struct {
 	mux        *mux.Mux
 	udp        *udpLayer
 	pc         *webrtc.PeerConnection
+	pcKind     string                 // "p2p" | "relay": which attempt owns pc ("" when none)
+	udpPC      *webrtc.PeerConnection // connection the udp layer belongs to
 	haveRemote bool
 	candidates []webrtc.ICECandidateInit
 	openCh     chan struct{}
@@ -130,16 +132,24 @@ func (l *link) udpLayer() *udpLayer {
 // attachUDP hands the link its unreliable data channel and starts the
 // session dispatcher on it. The UDP channel's open event may fire
 // before the mux channel's (order is not guaranteed), so this must not
-// depend on the link being active.
-func (l *link) attachUDP(dc io.ReadWriteCloser, services func() map[uint16]string) {
+// depend on the link being active. The channel must belong to the
+// link's current peer connection: a layer from an abandoned connection
+// (relay took over a still-negotiating P2P attempt) is replaced so the
+// live connection's UDP channel is not dropped as a duplicate.
+func (l *link) attachUDP(pc *webrtc.PeerConnection, dc io.ReadWriteCloser, services func() map[uint16]string) {
 	l.mu.Lock()
 	if l.udp != nil {
-		l.mu.Unlock()
-		_ = dc.Close()
-		return
+		if l.udpPC == pc {
+			l.mu.Unlock()
+			_ = dc.Close()
+			return
+		}
+		// stale layer owned by the abandoned connection
+		l.udp.closeAll()
 	}
 	layer := newUDPLayer(l, dc, services)
 	l.udp = layer
+	l.udpPC = pc
 	l.mu.Unlock()
 	go layer.readLoop()
 	go layer.reaper()
@@ -633,14 +643,22 @@ func (t *Tunnel) helloPeer(peer string, services, servicesUDP []string) {
 // onRelayAnswer applies the server's answer to our relay peer connection.
 func (t *Tunnel) onRelayAnswer(sig relaySignal) {
 	l := t.relayLinkFor(sig.Peer)
-	if l == nil || l.pc == nil {
+	if l == nil {
 		return
 	}
 	var answer webrtc.SessionDescription
 	if err := json.Unmarshal(sig.Payload, &answer); err != nil {
 		return
 	}
-	if err := l.pc.SetRemoteDescription(answer); err != nil {
+	// l.pc is mutated under l.mu (noteFailure, claimRelay); reading it
+	// unlocked raced with shutdown and could dereference nil
+	l.mu.Lock()
+	pc := l.pc
+	l.mu.Unlock()
+	if pc == nil {
+		return
+	}
+	if err := pc.SetRemoteDescription(answer); err != nil {
 		t.cfg.logf("relay: remote answer: %v", err)
 		return
 	}
@@ -649,14 +667,21 @@ func (t *Tunnel) onRelayAnswer(sig relaySignal) {
 // onRelayCandidate applies a server ICE candidate to our relay connection.
 func (t *Tunnel) onRelayCandidate(sig relaySignal) {
 	l := t.relayLinkFor(sig.Peer)
-	if l == nil || l.pc == nil {
+	if l == nil {
 		return
 	}
 	var init webrtc.ICECandidateInit
 	if err := json.Unmarshal(sig.Payload, &init); err != nil {
 		return
 	}
-	if err := l.pc.AddICECandidate(init); err != nil {
+	// see onRelayAnswer: read l.pc under l.mu
+	l.mu.Lock()
+	pc := l.pc
+	l.mu.Unlock()
+	if pc == nil {
+		return
+	}
+	if err := pc.AddICECandidate(init); err != nil {
 		t.cfg.logf("relay: adding candidate: %v", err)
 	}
 }
@@ -747,6 +772,7 @@ func (t *Tunnel) startP2P(peer string) {
 	if !busy {
 		l.lastP2P = time.Now()
 		l.pc = pc
+		l.pcKind = "p2p"
 	}
 	l.mu.Unlock()
 	t.mu.Unlock()
@@ -770,7 +796,12 @@ func (t *Tunnel) startP2P(peer string) {
 		case webrtc.PeerConnectionStateConnected:
 		case webrtc.PeerConnectionStateFailed,
 			webrtc.PeerConnectionStateClosed:
-			l.noteFailure()
+			// only a failure of the link's CURRENT connection may tear
+			// the link down: after a relay takeover the abandoned P2P
+			// attempt keeps ICE running until its own ~30s timeout and
+			// treating that stale failure as a link failure killed the
+			// working relay (see noteFailureIfCurrent)
+			l.noteFailureIfCurrent(pc)
 		case webrtc.PeerConnectionStateDisconnected:
 			// Disconnected is transient (ICE consent lapses for a few
 			// seconds on Wi-Fi roaming, network blips); tearing the link
@@ -791,9 +822,9 @@ func (t *Tunnel) startP2P(peer string) {
 			t.cfg.logf("detaching data channel: %v", err)
 			return
 		}
-		l.activate("p2p", detached, t.openerFor())
+		l.activate(pc, "p2p", detached, t.openerFor())
 	})
-	dc.OnClose(func() { l.noteFailure() })
+	dc.OnClose(func() { l.noteFailureIfCurrent(pc) })
 
 	// second, unordered+unreliable channel for UDP datagrams
 	unreliable := false
@@ -812,7 +843,7 @@ func (t *Tunnel) startP2P(peer string) {
 			t.cfg.logf("detaching udp channel: %v", err)
 			return
 		}
-		l.attachUDP(detached, t.udpOpenerFor())
+		l.attachUDP(pc, detached, t.udpOpenerFor())
 	})
 
 	offer, err := pc.CreateOffer(nil)
@@ -880,6 +911,7 @@ func (t *Tunnel) onOffer(peer string, payload []byte) {
 		return
 	}
 	l.pc = pc
+	l.pcKind = "p2p"
 	l.mu.Unlock()
 	// a failed answer attempt must not leave a half-initialized pc
 	// behind: it would block every future offer for this peer and the
@@ -890,6 +922,7 @@ func (t *Tunnel) onOffer(peer string, payload []byte) {
 		if l.pc == pc {
 			_ = pc.Close()
 			l.pc = nil
+			l.pcKind = ""
 		}
 		l.mu.Unlock()
 	}
@@ -930,7 +963,7 @@ func (t *Tunnel) onOffer(peer string, payload []byte) {
 					t.cfg.logf("detaching udp channel: %v", err)
 					return
 				}
-				l.attachUDP(detached, t.udpOpenerFor())
+				l.attachUDP(pc, detached, t.udpOpenerFor())
 			})
 			return
 		}
@@ -949,9 +982,9 @@ func (t *Tunnel) onOffer(peer string, payload []byte) {
 				t.cfg.logf("detaching data channel: %v", err)
 				return
 			}
-			l.activate("p2p", detached, t.openerFor())
+			l.activate(pc, "p2p", detached, t.openerFor())
 		})
-		dc.OnClose(func() { l.noteFailure() })
+		dc.OnClose(func() { l.noteFailureIfCurrent(pc) })
 	})
 
 	var offer webrtc.SessionDescription
@@ -1027,6 +1060,36 @@ func (t *Tunnel) requestRelay(peer string) {
 	t.sendControl(wire.Control{Type: wire.CtrlRelayReq, To: peer})
 }
 
+// claimRelay records pc as the link's relay peer connection. While a
+// P2P attempt is still negotiating (mode "down") the relay takes over
+// and the abandoned connection is returned for the caller to close:
+// discarding the relay instead (the pre-v2.2.5 behavior) killed the
+// automatic fallback — the pending P2P only failed ~15s later, its
+// retry went straight back to P2P, and no attempt ever reached the
+// working relay. An active P2P link (mode "p2p") is kept: a working
+// direct connection beats a relay. A pending relay is kept too (one
+// relay attempt is never preempted by another).
+func (l *link) claimRelay(pc *webrtc.PeerConnection) (busy bool, abandoned *webrtc.PeerConnection) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	busy = l.pc != nil
+	if busy && l.mode == "down" && l.pcKind == "p2p" {
+		abandoned = l.pc
+		busy = false
+		if l.udp != nil && l.udpPC == abandoned {
+			// a UDP layer from the abandoned attempt is dead weight
+			l.udp.closeAll()
+			l.udp = nil
+			l.udpPC = nil
+		}
+	}
+	if !busy {
+		l.pc = pc
+		l.pcKind = "relay"
+	}
+	return busy, abandoned
+}
+
 // startRelay opens a data channel toward the server for peer.
 func (t *Tunnel) startRelay(peer string) {
 	pc, err := t.api.NewPeerConnection(webrtc.Configuration{ICEServers: t.iceServers()})
@@ -1043,13 +1106,14 @@ func (t *Tunnel) startRelay(peer string) {
 		l.onFailure = func() { t.scheduleRetry(peer) }
 		t.links[peer] = l
 	}
-	l.mu.Lock()
-	busy := l.pc != nil
-	if !busy {
-		l.pc = pc
-	}
-	l.mu.Unlock()
+	busy, abandoned := l.claimRelay(pc)
 	t.mu.Unlock()
+	if abandoned != nil {
+		// close the abandoned P2P attempt outside the link lock; its
+		// stale failure callback only closes it again (see
+		// noteFailureIfCurrent) and must not tear down this relay
+		_ = abandoned.Close()
+	}
 	if busy {
 		_ = pc.Close()
 		return
@@ -1070,7 +1134,8 @@ func (t *Tunnel) startRelay(peer string) {
 		switch s {
 		case webrtc.PeerConnectionStateFailed,
 			webrtc.PeerConnectionStateClosed:
-			l.noteFailure()
+			// stale-pc guard; see the note in startP2P
+			l.noteFailureIfCurrent(pc)
 		case webrtc.PeerConnectionStateDisconnected:
 			// transient; see the note in startP2P
 			t.cfg.dbgf("relay %s: connection disconnected (transient); keeping link", peer)
@@ -1088,9 +1153,9 @@ func (t *Tunnel) startRelay(peer string) {
 			t.cfg.logf("detaching relay channel: %v", err)
 			return
 		}
-		l.activate("relay", detached, t.openerFor())
+		l.activate(pc, "relay", detached, t.openerFor())
 	})
-	dc.OnClose(func() { l.noteFailure() })
+	dc.OnClose(func() { l.noteFailureIfCurrent(pc) })
 
 	// second, unordered+unreliable channel for UDP datagrams
 	unreliable := false
@@ -1109,7 +1174,7 @@ func (t *Tunnel) startRelay(peer string) {
 			t.cfg.logf("detaching udp relay channel: %v", err)
 			return
 		}
-		l.attachUDP(detached, t.udpOpenerFor())
+		l.attachUDP(pc, detached, t.udpOpenerFor())
 	})
 
 	offer, err := pc.CreateOffer(nil)
@@ -1126,10 +1191,14 @@ func (t *Tunnel) startRelay(peer string) {
 	t.cfg.dbgf("relay %s: offer sent to server", peer)
 }
 
-// activate switches a link to an active data channel.
-func (l *link) activate(mode string, dc io.ReadWriteCloser, opener mux.OpenOpener) {
+// activate switches a link to an active data channel. The channel
+// must belong to the link's current peer connection: after a relay
+// takeover the abandoned P2P attempt's channels may still fire open
+// events, and activating one would run the live link over a connection
+// that is about to close.
+func (l *link) activate(pc *webrtc.PeerConnection, mode string, dc io.ReadWriteCloser, opener mux.OpenOpener) {
 	l.mu.Lock()
-	if l.mode != "down" {
+	if l.pc != pc || l.mode != "down" {
 		// already active (or transitioning); ignore a stale open and
 		// close the abandoned channel so it does not linger open until
 		// the peer connection is garbage-collected
@@ -1246,6 +1315,23 @@ func (l *link) noteFailure() {
 	}
 }
 
+// noteFailureIfCurrent tears the link down only when pc is still the
+// link's active peer connection. After a relay takeover the abandoned
+// P2P attempt keeps running until its own ICE timeout fires (~30s);
+// treating that stale failure as a link failure killed the working
+// relay link and sent the retry loop back to P2P forever — without
+// -force-relay the fallback never survived. A stale PC is just closed.
+func (l *link) noteFailureIfCurrent(pc *webrtc.PeerConnection) {
+	l.mu.Lock()
+	stale := l.pc != pc
+	l.mu.Unlock()
+	if stale {
+		_ = pc.Close()
+		return
+	}
+	l.noteFailure()
+}
+
 // shutdownLocked closes every resource of the link: data channels, mux,
 // UDP session layer and the peer connection. The caller holds l.mu (or
 // has otherwise exclusive access to the link).
@@ -1266,6 +1352,8 @@ func (l *link) shutdownLocked() {
 		_ = l.pc.Close()
 		l.pc = nil
 	}
+	l.pcKind = ""
+	l.udpPC = nil
 }
 
 // shutdown tears the link down without scheduling a retry.

@@ -348,6 +348,23 @@ io.Copy 默认 32KB 缓冲 > 16KB 帧上限，接收端 readLoop 缓冲不足 �
   缺陷，凡涉及信令寻址字段的功能必须有真实跨网拓扑的验收测试；
 - **验证**：新增 `TestRelayCandidateCarriesPeer` 回归测试（真实 offer/answer 交换）。
 
+### v2.2.5：P2P→relay 自动回退失效修复（公网实测发现）
+
+- **现象**：无法 P2P 的两台机器之间不加 `-force-relay` 时永远连不上，加 `-force-relay`
+  立即正常——回退路径形同虚设；
+- **根因（两处叠加）**：① `startRelay` 判忙只看 `l.pc != nil`，relay-ok 到达时仍在
+  协商的 P2P 占着位置，relay 被直接放弃；② 废弃的 P2P 连接 ICE 跑到 ~30s Failed 时
+  无条件 `noteFailure()`，会拆掉已经建立的正常 relay。两处叠加的结果是不加
+  force-relay 时链路状态机在 P2P 与 relay 之间空转，永远落不到 relay；
+- **修复**：`claimRelay`（协商中的 P2P 让位给 relay，已激活的 P2P 优先、在途 relay
+  不被抢占）+ `noteFailureIfCurrent`（只有当前连接的失败才拆链路，废弃连接只关闭
+  自身）+ `activate`/`attachUDP` 连接归属校验（废弃连接的通道晚到不再激活死连接、
+  新连接的 UDP 通道不再被过期层顶掉）+ relay answer/候选持锁读 `l.pc`；
+- **教训**：状态机的"抢占/接管"语义必须显式建模（谁可以让位给谁、废弃方如何退出），
+  靠"判忙即拒绝"会让回退路径永远走不到；废弃资源的迟到回调一律要做归属/代际校验；
+- **验证**：新增 7 项回归测试（`fallback_v225_test.go`）；5 包 `-count=2` 全绿 +
+  冒烟 6/6；全链路在公网双 NAT 场景实测（`-ice none` 强制 P2P 必败验证自动回退）。
+
 ## 9. 已知限制与未验证项（如实声明）
 
 - **race detector 未运行**：本机（云电脑）无 C 工具链，并发正确性靠人工多遍审查 + 行为测试保障；
@@ -383,6 +400,7 @@ io.Copy 默认 32KB 缓冲 > 16KB 帧上限，接收端 readLoop 缓冲不足 �
 | v2.2.2 | wb 借鉴 | SCTP 发送队列流控门（1 MiB 高/低水位滞回，P2P 上传 9.7→20+ MB/s）+ 6 项流控单测 |
 | v2.2.3 | 回归修复 | 流控门生产失效修复（dcCounter 转发）、服务端 bye/桥双启动/锁一致性/UDP 串服务等 9 项 + 9 项回归测试 |
 | v2.2.4 | 生产 bug | relay 候选缺 Peer 字段致跨 NAT relay 全断（公网抓包定位），补字段 + 回归测试 |
+| v2.2.5 | 回退修复 | P2P→relay 自动回退永不生效修复（claimRelay 接管 + noteFailureIfCurrent stale 守卫 + 通道归属校验），7 项回归测试 |
 
 ## 11. 后续候选方向
 

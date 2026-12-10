@@ -3,6 +3,42 @@
 所有显著变更记录于此。格式参考 [Keep a Changelog](https://keepachangelog.com/)；
 版本号语义：主版本.功能.修补。架构与完整开发历程见 [DEVELOPMENT.md](DEVELOPMENT.md)。
 
+## [v2.2.5] — 2026-12-10
+
+**主题：修复不加 `-force-relay` 时 P2P→relay 自动回退永不生效（公网实测发现）**
+
+### Fixed 修复（严重）
+
+- **relay-ok 到达即被丢弃（回退失效主因）**：`startRelay` 只看 `l.pc != nil` 判忙——
+  P2P 超时（默认 15s）请求 relay、relay-ok 约 3s 后到达时，仍在协商的 P2P 连接占着
+  `l.pc`，relay 尝试被直接关闭放弃；随后 P2P 的 ICE 失败触发重试，而 `scheduleRetry`
+  按上次 P2P 时间又先试 P2P——循环永远到不了可用的 relay。修复：提取 `claimRelay`，
+  当链路仍在协商（mode "down"）且占用者是 P2P 尝试时，relay 接管并关闭被废弃的
+  连接；P2P 已激活（mode "p2p"）或已有 relay 在途时保持现状（可用直连优先于 relay，
+  relay 不被另一个 relay 抢占）；
+- **废弃 P2P 连接的迟到失败拆掉正常 relay 链路**：被接管的 P2P 连接 ICE 继续跑到
+  自己的 ~30s 超时进入 Failed，`OnConnectionStateChange` 无条件调 `noteFailure()`
+  把工作正常的 relay 链路整个拆掉、重试又回到 P2P。修复：新增 `noteFailureIfCurrent(pc)`
+  ——仅当该连接仍是链路当前连接时才拆链路，废弃连接只关闭自身；三处 PC 状态回调
+  （startP2P / onOffer 应答方 / startRelay）及三处 `dc.OnClose` 全部接线；
+- **废弃连接的通道晚开激活死连接**：`activate` 原来只检查 mode，relay 接管后被废弃
+  P2P 的 mux/UDP 通道晚到 open 事件仍可能把链路激活到即将关闭的连接上。修复：
+  `activate`/`attachUDP` 校验通道所属连接是否为链路当前连接，过期通道直接关闭，
+  过期 UDP 层被新连接的通道替换（否则 relay UDP 转发会被静默丢弃）；
+- **relay answer/候选对 `l.pc` 无锁读取**：`onRelayAnswer`/`onRelayCandidate` 读
+  `l.pc` 未持锁，与 shutdown 竞态可解引用 nil。统一持 `l.mu` 读取。
+
+### Added 测试
+
+- 新增 7 项回归测试（`fallback_v225_test.go`）：relay 接管协商中的 P2P、不抢占
+  已激活 P2P / 在途 relay、废弃 PC 迟到失败不拆 relay 链路、activate/attachUDP
+  过期连接守卫、同连接 UDP 通道去重。
+
+### 验证
+
+- gofmt/vet 干净；5 个测试包全量回归 + `-count=2` 双跑全绿；冒烟 6/6。
+  全链路跨 NAT 回退在公网部署实测验证（见发布说明）。
+
 ## [v2.2.4] — 2026-12-10
 
 **主题：修复 relay 跨 NAT 完全不可用的生产 bug（公网实测发现）**
