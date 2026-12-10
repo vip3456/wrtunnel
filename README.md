@@ -1,4 +1,4 @@
-# wrtunnel v2.2.1
+# wrtunnel v2.2.2
 
 基于 WebRTC 的内网穿透 / 端口转发工具。无需组网、无需公网 IP：内网机器主动连出到一台可访问的
 信令服务器加入受密码保护的「社区」，社区成员之间优先 **P2P 直连**（ICE 打洞，数据端到端加密），
@@ -256,7 +256,7 @@ curl http://127.0.0.1:9000/    # 应返回 8080 服务内容
 
 ```powershell
 # 需要 Go 1.21+
-powershell -ExecutionPolicy Bypass -File build-all.ps1 -Version 2.1.0
+powershell -ExecutionPolicy Bypass -File build-all.ps1 -Version 2.2.2
 ```
 
 产物输出到 `dist/`，并自动生成 `SHA256SUMS.txt`。
@@ -265,7 +265,7 @@ powershell -ExecutionPolicy Bypass -File build-all.ps1 -Version 2.1.0
 
 - relay 流量经服务器中转（P2P 建立失败时的兜底路径），带宽受服务器限制。
 - 未内置 TURN；在对称 NAT 场景可通过 `--ice` 挂外部 TURN 提升打通率（客户端默认已内置公共 STUN 列表，`--ice none` 可关闭）。
-- 同一 DataChannel 上的一条慢流会对其他流产生背压（v2.1.0 起以背压代替丢帧，优先保证数据完整性）。
+- 同一 DataChannel 上的一条慢流会对其他流产生背压（v2.1.0 起以背压代替丢帧，优先保证数据完整性；v2.2.2 起发送队列有 1 MiB 水位上限，慢对端不再无界积压内存）。
 - 控制台令牌为明文 HTTP，生产环境请置于 TLS 反向代理之后。
 
 > AI生成

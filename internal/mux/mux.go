@@ -92,21 +92,25 @@ type OpenOpener func(stream uint32, service uint16) io.ReadWriteCloser
 
 // Mux multiplexes streams over a single channel.
 type Mux struct {
-	mu      sync.Mutex
-	closed  bool
-	dc      io.ReadWriteCloser
-	wmu     sync.Mutex // serializes writes to the underlying channel
-	streams map[uint32]*stream
-	opener  OpenOpener
+	mu       sync.Mutex
+	closed   bool
+	closedCh chan struct{} // closed on shutdown; wakes flowGate waiters
+	dc       io.ReadWriteCloser
+	wmu      sync.Mutex // serializes writes to the underlying channel
+	gate     *flowGate  // nil when the channel lacks bufferedAmount control
+	streams  map[uint32]*stream
+	opener   OpenOpener
 }
 
 // New creates a mux over dc. opener handles incoming open frames; if
 // opener is nil, incoming open frames are rejected.
 func New(dc io.ReadWriteCloser, opener OpenOpener) *Mux {
 	m := &Mux{
-		dc:      dc,
-		streams: make(map[uint32]*stream),
-		opener:  opener,
+		dc:       dc,
+		closedCh: make(chan struct{}),
+		gate:     newFlowGate(dc),
+		streams:  make(map[uint32]*stream),
+		opener:   opener,
 	}
 	go m.readLoop()
 	return m
@@ -199,10 +203,16 @@ func (m *Mux) writeFrameLocked(f Frame) error {
 }
 
 // writeFrameUnsafe writes without checking m.closed (the caller has
-// already checked) but still serializes via wmu.
+// already checked) but still serializes via wmu. Data-path writes pass
+// through the flow gate first: while the SCTP send queue is above the
+// high water mark (slow peer, unACKed data) the writer stalls so the
+// queue stays bounded instead of growing without limit. Control frames
+// (writeFrameLocked) skip the gate: they are tiny and blocking the read
+// loop on them would stall inbound delivery.
 func (m *Mux) writeFrameUnsafe(f Frame) error {
 	m.wmu.Lock()
 	defer m.wmu.Unlock()
+	m.gate.wait(m.closedCh)
 	return WriteFrame(m.dc, f)
 }
 
@@ -243,12 +253,16 @@ func (m *Mux) Open(service uint16) (*stream, error) {
 // closeAll closes every stream and marks the mux closed.
 func (m *Mux) closeAll() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.closed = true
+	if !m.closed {
+		m.closed = true
+		close(m.closedCh) // releases flowGate waiters without m.mu
+	}
 	for _, s := range m.streams {
 		s.closeLocked()
 	}
 	m.streams = make(map[uint32]*stream)
+	m.mu.Unlock()
+	m.gate.wake()
 }
 
 // Close closes the mux and its underlying channel.

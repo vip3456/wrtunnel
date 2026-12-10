@@ -3,6 +3,25 @@
 所有显著变更记录于此。格式参考 [Keep a Changelog](https://keepachangelog.com/)；
 版本号语义：主版本.功能.修补。架构与完整开发历程见 [DEVELOPMENT.md](DEVELOPMENT.md)。
 
+## [v2.2.2] — 2026-12-10
+
+**主题：借鉴 whitelist-bypass 的 SCTP 发送队列流控（DCFlowGate）**
+
+### Added 新增
+
+- **mux SCTP 发送队列流控**：pion 的 `WriteSCTP` 永不阻塞，数据在关联发送队列中无上限积压直到对端 ACK——慢对端时内存无界增长。新增流控门（改编自 whitelist-bypass 的 DCFlowGate）：`bufferedAmount` 超过高水位（1 MiB）后数据帧写入暂停，排空至低水位（512 KiB）恢复（滞回语义）；`OnBufferedAmountLow` 回调唤醒 + 100ms 轮询兜底；控制帧（open/close）跳过流控门，读循环不被反压拖住。通道不支持 bufferedAmount 控制面（如测试用 net.Pipe）时优雅降级为原有行为；
+- mux 关闭时立即唤醒流控等待者（独立 `closedCh` 信号，不经 mux 锁——避免与 `handle()` 持锁写控制帧构成 AB-BA 锁序倒置）。
+
+### Changed 变化
+
+- 已知限制更新：mux 跨流队头阻塞缓解——慢流反压不再无界积压发送队列内存（上限 1 MiB），由上游 `io.Copy` 反压源头；彻底消除仍需 per-stream credit 窗口（候选方向保留）。
+
+### 验证
+
+- gofmt/vet 干净；5 个测试包全量回归全绿（mux 新增 6 项流控单测：降级/高水位阻塞/滞回带/轮询兜底/关闭唤醒/控制帧跳闸）；
+- 进程级冒烟 6/6（TCP 基线、16MB 大流量、UDP P2P、UDP relay、混合链路）；
+- 吞吐基准（64MB×双向×2 轮）：P2P 下载持平（23.7–26.2 vs 基线 24.6 MB/s），P2P 上传 9.7→20.4–22.1，relay 下载 12.5→14.5–20.2，relay 上传 8.0→10.7–15.8——无回归，发送路径显著改善。
+
 ## [v2.2.1] — 2026-12-10
 
 **主题：两遍全量代码审查（正确性 / 生命周期 / 资源泄漏专项）**

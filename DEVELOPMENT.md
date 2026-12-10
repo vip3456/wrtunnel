@@ -307,6 +307,21 @@ io.Copy 默认 32KB 缓冲 > 16KB 帧上限，接收端 readLoop 缓冲不足 �
 - FrameOpen 时 opener 拨号（最长 5s）阻塞 readLoop：若改为异步需引入“连接中”状态
   并缓存后续数据帧，复杂度大且正确收益小，保留同步语义。
 
+### v2.2.2：SCTP 发送队列流控（借鉴 whitelist-bypass DCFlowGate）
+
+- **动机**：同类项目调研（wrtunnel-同类项目对比调研报告.html）指出 wrtunnel 唯一明确值得跟进的
+  借鉴项。pion `stream.WriteSCTP` 不阻塞（packetize 后入关联发送队列），`bufferedAmount` 无上限
+  增长直到对端 ACK——慢对端时内存无界积压；
+- **实现**（`internal/mux/flowgate.go`，约 110 行）：接口断言 dc 是否暴露
+  `BufferedAmount/SetBufferedAmountLowThreshold/OnBufferedAmountLow`（pion detached 通道三者皆有，
+  测试用 net.Pipe/dcChan 无 → 优雅降级）；高水位 1 MiB / 低水位 512 KiB 滞回（wb 语义：超高位后
+  排空至低位才放行）；回调唤醒 + 100ms 轮询兜底；仅数据帧路径（`writeFrameUnsafe`）过闸，
+  控制帧（`writeFrameLocked`）跳闸防止读循环反压；
+- **锁序修正**：等待循环不得调用 `isClosed()`（wmu→m.mu 与 handle() 的 m.mu→wmu 构成 AB-BA
+  倒置），改用独立 `closedCh`（closeAll 关闭）作唤醒信号；
+- **验证**：6 项新单测（降级/高水位阻塞/滞回带不放行/无回调轮询兜底/关闭立即唤醒/控制帧跳闸）
+  + 全量回归 + 冒烟 6/6 + 基准两轮（P2P 上传 9.7→20.4/22.1 MB/s，relay 双向 +30%~100%，无回归）。
+
 ## 9. 已知限制与未验证项（如实声明）
 
 - **race detector 未运行**：本机（云电脑）无 C 工具链，并发正确性靠人工多遍审查 + 行为测试保障；
@@ -315,7 +330,8 @@ io.Copy 默认 32KB 缓冲 > 16KB 帧上限，接收端 readLoop 缓冲不足 �
 - **默认 STUN 依赖公网可达性**：内置 4 个公共 STUN 均为第三方服务，受限网络可能全部不可达
   （可 `--ice none` 关闭或 `--ice` 指定自有 STUN/TURN）；
 - **mux 跨流队头阻塞**：v2.1.0 以背压代替丢帧后，同一条 DataChannel 上一条慢流会阻塞其他流的
-  读取（对端 TCP 写入随之反压），彻底解决需引入 credit 窗口（候选方向）；
+  读取（对端 TCP 写入随之反压）；v2.2.2 起发送队列受流控门限制（1 MiB 高水位），慢对端不再
+  无界积压内存，但跨流串行化仍存在，彻底解决需 per-stream credit 窗口（候选方向）；
 - **flag 显式覆盖边界**：`--force-relay=false` 显式传参时配置文件的 forceRelay:true 依然生效
   （"非空才生效"语义），影响极小但存在；
 - **relay 模式数据在服务端可见明文**：设计使然，请部署在自有可信机器（README 安全章节已说明）；
@@ -338,6 +354,7 @@ io.Copy 默认 32KB 缓冲 > 16KB 帧上限，接收端 readLoop 缓冲不足 �
 | v2.1.0 | RustDesk 借鉴 | mux 不丢帧 + 别名 bug 修复、Disconnected 瞬态化、relay 限流、通道模式校验、内置默认 STUN |
 | v2.2.0 | rtctunnel 借鉴 | UDP 转发（不可靠 DC + 会话层）、mux 大帧 bug 修复、吞吐基准脚本、3.0 独立信令密钥设计定型 |
 | v2.2.1 | 全量审查 | mux 小缓冲丢尾、离线资源泄漏、重连 goroutine 泄漏、服务端 parked/重复行/UDP 桥三处 |
+| v2.2.2 | wb 借鉴 | SCTP 发送队列流控门（1 MiB 高/低水位滞回，P2P 上传 9.7→20+ MB/s）+ 6 项流控单测 |
 
 ## 11. 后续候选方向
 
@@ -354,7 +371,8 @@ P2P 信令（暴露 SDP、内网 IP 候选；数据面 DTLS 仍端到端安全�
 
 ### 其他候选
 
-- mux credit 窗口（per-stream 接收窗口 + window_update），消除跨流队头阻塞；
+- mux credit 窗口（per-stream 接收窗口 + window_update），彻底消除跨流队头阻塞
+  （v2.2.2 流控门已限制发送队列内存，credit 窗口解决的是跨流串行化本身）；
 - mux 帧上限 16KB→64KB（需协议版本协商，否则炸旧接收端）；
 - UDP 会话数纳入面板/控制台统计；
 - 服务端 relay 也注入可选默认 STUN（当前仅客户端内置，服务端需 --ice 显式配置）；
