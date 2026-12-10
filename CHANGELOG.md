@@ -3,6 +3,27 @@
 所有显著变更记录于此。格式参考 [Keep a Changelog](https://keepachangelog.com/)；
 版本号语义：主版本.功能.修补。架构与完整开发历程见 [DEVELOPMENT.md](DEVELOPMENT.md)。
 
+## [v2.2.4] — 2026-12-10
+
+**主题：修复 relay 跨 NAT 完全不可用的生产 bug（公网实测发现）**
+
+### Fixed 修复
+
+- **服务器 relay ICE 候选缺少 Peer 字段**（严重，生产环境 relay 完全失效）：
+  `newRelayPeerConnection` 的 `OnICECandidate` 回调向客户端发送候选时漏掉了
+  `Peer` 字段，而客户端按 `sig.Peer` 定位 relay 链路——所有服务器候选被静默丢弃。
+  连锁后果：客户端永远不知道服务器的 `<ip>:8890` 候选，从不向其发包；地址受限型
+  客户端 NAT 同时丢弃服务器主动发起的 ICE 检查（客户端 socket 从未向该地址发包），
+  双向全断，跨网 relay ICE 必然 30s 超时失败。回环测试因无 NAT 且 ICE 的
+  peer-reflexive 机制兜底而全部通过，故此前未暴露——公网部署实测（tcpdump 服务器侧
+  + pktmon 客户端侧双向抓包）定位。修复：候选信号补上 `Peer` 字段；
+- 新增回归测试 `TestRelayCandidateCarriesPeer`（完整 offer/answer 交换后校验
+  候选信号的 Peer/From/To 寻址与候选载荷）。
+
+### 验证
+
+- gofmt/vet 干净；5 个测试包全量回归全绿；修复后公网复测 relay 连通（见发布说明）。
+
 ## [v2.2.3] — 2026-12-10
 
 **主题：两遍全量源码审查修复（含 v2.2.2 流控门失效回归）**

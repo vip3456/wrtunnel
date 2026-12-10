@@ -336,6 +336,18 @@ io.Copy 默认 32KB 缓冲 > 16KB 帧上限，接收端 readLoop 缓冲不足 �
 - 测试：新增 9 项回归；修正 TestEndToEndUDP 固定端口与 TestStatusAPI 注册竞态两处测试自身问题；
 - 验证：gofmt/vet 干净、5 包全量回归 + `-count=2` 双跑全绿、冒烟 6/6。
 
+### v2.2.4：relay 跨 NAT 失效修复（公网实测发现）
+
+- **现象**：公网部署后 force-relay 必失败（30s ICE 超时），回环测试全部通过；
+- **定位过程**：服务器侧 tcpdump 显示服务器持续向客户端候选发包但零回包；客户端侧
+  pktmon 显示客户端既不向 `:8890` 发包也收不到包；审读信令代码发现候选信号缺
+  `Peer` 字段 → 客户端 `relayLinkFor("")` 返回 nil 静默丢弃服务器候选 → 客户端
+  无服务器候选可检查 → 地址受限 NAT 拒绝服务器入站检查 → 双向全断；
+- **修复**：`newRelayPeerConnection(cc, peer)` 携带 peer，候选信号补 `Peer` 字段；
+- **教训**：ICE 的 peer-reflexive 机制让回环/局域网测试掩盖了“一端候选从未送达”的
+  缺陷，凡涉及信令寻址字段的功能必须有真实跨网拓扑的验收测试；
+- **验证**：新增 `TestRelayCandidateCarriesPeer` 回归测试（真实 offer/answer 交换）。
+
 ## 9. 已知限制与未验证项（如实声明）
 
 - **race detector 未运行**：本机（云电脑）无 C 工具链，并发正确性靠人工多遍审查 + 行为测试保障；
@@ -370,6 +382,7 @@ io.Copy 默认 32KB 缓冲 > 16KB 帧上限，接收端 readLoop 缓冲不足 �
 | v2.2.1 | 全量审查 | mux 小缓冲丢尾、离线资源泄漏、重连 goroutine 泄漏、服务端 parked/重复行/UDP 桥三处 |
 | v2.2.2 | wb 借鉴 | SCTP 发送队列流控门（1 MiB 高/低水位滞回，P2P 上传 9.7→20+ MB/s）+ 6 项流控单测 |
 | v2.2.3 | 回归修复 | 流控门生产失效修复（dcCounter 转发）、服务端 bye/桥双启动/锁一致性/UDP 串服务等 9 项 + 9 项回归测试 |
+| v2.2.4 | 生产 bug | relay 候选缺 Peer 字段致跨 NAT relay 全断（公网抓包定位），补字段 + 回归测试 |
 
 ## 11. 后续候选方向
 

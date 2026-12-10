@@ -885,7 +885,7 @@ func (s *Server) relayAnswer(cc *clientConn, sig relaySignal) {
 			s.logError("relay: %s exceeded the per-client link limit (%d); refusing bridge for peer %s", cc.id, maxRelayLinksPerClient, peer)
 			return
 		}
-		pc, err := s.newRelayPeerConnection(cc)
+		pc, err := s.newRelayPeerConnection(cc, peer)
 		if err != nil {
 			s.logError("relay: creating pc for %s: %v", cc.id, err)
 			return
@@ -981,7 +981,7 @@ func (s *Server) ensureRelayAPI() error {
 	return s.relayErr
 }
 
-func (s *Server) newRelayPeerConnection(cc *clientConn) (*webrtc.PeerConnection, error) {
+func (s *Server) newRelayPeerConnection(cc *clientConn, peer string) (*webrtc.PeerConnection, error) {
 	if err := s.ensureRelayAPI(); err != nil {
 		return nil, err
 	}
@@ -995,7 +995,14 @@ func (s *Server) newRelayPeerConnection(cc *clientConn) (*webrtc.PeerConnection,
 			return
 		}
 		payload, _ := json.Marshal(c.ToJSON())
-		out, _ := json.Marshal(relaySignal{Type: wire.TypeCandidate, From: "server", To: cc.id, Payload: payload})
+		// Peer MUST be set: the client locates its relay link by sig.Peer,
+		// and without it every server candidate was silently dropped. The
+		// client then never learned the server's <ip>:8890 candidate, never
+		// sent a check there, and address-restricted client NATs blocked
+		// the server's own checks as well — relay ICE could then only work
+		// on loopback (peer-reflexive discovery) and failed across real
+		// networks (fixed in v2.2.4).
+		out, _ := json.Marshal(relaySignal{Type: wire.TypeCandidate, From: "server", To: cc.id, Peer: peer, Payload: payload})
 		select {
 		case cc.out <- out:
 		default:
