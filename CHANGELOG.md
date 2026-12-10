@@ -3,6 +3,43 @@
 所有显著变更记录于此。格式参考 [Keep a Changelog](https://keepachangelog.com/)；
 版本号语义：主版本.功能.修补。架构与完整开发历程见 [DEVELOPMENT.md](DEVELOPMENT.md)。
 
+## [v2.2.1] — 2026-12-10
+
+**主题：两遍全量代码审查（正确性 / 生命周期 / 资源泄漏专项）**
+
+### Fixed 修复
+
+- **mux `stream.Read` 小缓冲丢尾（严重）**：读取缓冲小于帧长时（如 bufio 512B vs 最大
+  ~16KB 帧），未装进 p 的尾部字节被静默丢弃——小缓冲读者会随机丢数据。修复：余量
+  缓冲，后续 Read 续传；新增 7 字节小缓冲全量读取回归测试；
+- **对端离线资源泄漏**：`removeLink`（收到 bye）只删 map 不拆链路——PC、DataChannel、
+  mux、UDP 会话层全部滞留到 ICE 超时。修复：统一 `shutdown()` 全量拆除（新增
+  `shutdownLocked`，`noteFailure` 复用）；
+- **重连 writer goroutine 泄漏**：`runSession` 仅在整体退出时关 `wsOut`，断线重连
+  路径上旧 writer goroutine 永久阻塞在旧通道上，每次重连泄漏一个。修复：writer
+  增加 `writerDone` 退出信号；同时移除 `ctx.Done` 路径的 `close(wsOut)`（迟到的
+  ICE 回调再发送会向已关闭通道发送而 panic）；
+- **服务端 janitor 不清 parked 通道**：relay 期待过期后 parked 的 DataChannel
+  （TCP 与 UDP 两张表）永久滞留，每个废弃桥泄漏一条通道。修复：期待过期时同步
+  关闭并删除对应 parked 条目；
+- **社区重复建行**：管理 API 反复 POST 同名社区会在持久化配置中累积重复行
+  （upsert 了内存 map 却 append 配置数组）。修复：按 ID 替换，新增回归测试；
+- **删社区不拆 UDP 桥**：`removeCommunityBridges` 只扫 TCP 桥表；UDP-only 桥不会被
+  关闭。修复：两张表都扫；
+- **控制台看不到 UDP 桥**：Status 只列 TCP 桥。修复：UDP 桥以 `relay-udp` 模式
+  一并列出。
+
+### Removed 清理（死代码）
+
+- `mux.WriteFrameSafe`（零调用方）、`stream.mu`（未用字段）、`udpSession.closed`
+  （未用字段）；UDP 对端解析错误信息空 peer 的小缺陷。
+
+### 验证
+
+- gofmt/vet 干净，5 个测试包全量回归全绿（含 2 项新增回归测试）；
+- 11 平台重建；进程级冒烟 6/6（TCP 基线、16MB 大流量、UDP P2P、UDP relay、
+  同链路 TCP+UDP 混合）。
+
 ## [v2.2.0] — 2026-12-10
 
 **主题：参考 rtctunnel 的功能扩展——UDP 转发**

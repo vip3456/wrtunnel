@@ -72,7 +72,6 @@ type udpSession struct {
 	conn   net.Conn     // expose side: connected socket toward the service
 	byAddr string       // visitor side: addr.String() key
 	last   atomic.Int64 // unix nano of last activity
-	closed bool
 }
 
 // udpLayer multiplexes UDP sessions over one unreliable data channel.
@@ -362,8 +361,9 @@ func (t *Tunnel) ServeUDPForward(ctx context.Context, spec ForwardSpec) error {
 		}
 		l := t.linkFor(peerResolved)
 		if l == nil {
+			peer := peerResolved
 			peerResolved = "" // peer may have left; re-resolve next time
-			return nil, fmt.Errorf("unknown peer %s", peerResolved)
+			return nil, fmt.Errorf("unknown peer %s", peer)
 		}
 		if layer := l.udpLayer(); layer != nil {
 			return layer, nil

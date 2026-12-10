@@ -213,13 +213,6 @@ func (m *Mux) isClosed() bool {
 	return m.closed
 }
 
-// WriteFrameSafe writes a frame from any goroutine.
-func (m *Mux) WriteFrameSafe(f Frame) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.writeFrameLocked(f)
-}
-
 // Open opens a new outbound stream for the given service port and
 // returns it. The returned stream implements io.ReadWriteCloser.
 func (m *Mux) Open(service uint16) (*stream, error) {
@@ -276,11 +269,17 @@ type Stream = stream
 type stream struct {
 	mux    *Mux
 	id     uint32
-	mu     sync.Mutex
 	closed bool
 	in     chan []byte
 	dst    io.Writer // peer side: destination for inbound data (local conn)
 	done   chan struct{}
+
+	// remainder buffers what a previous Read could not fit into the
+	// caller's p; without it, tail bytes would be silently dropped for
+	// readers with small buffers (e.g. bufio with 512 B vs frames of up
+	// to ~16 KiB).
+	rem   []byte
+	remMu sync.Mutex
 }
 
 func newStream(m *Mux, id uint32, dst io.Writer) *stream {
@@ -369,29 +368,42 @@ func (s *stream) Write(p []byte) (int, error) {
 // Read reads data arriving from the remote side. Buffered payloads are
 // always flushed before EOF when the stream closes, so a close frame
 // that arrives after data frames (the normal SCTP ordering) never loses
-// data.
+// data. A payload larger than p is buffered and served by subsequent
+// Read calls instead of being truncated.
 func (s *stream) Read(p []byte) (int, error) {
+	s.remMu.Lock()
+	if len(s.rem) > 0 {
+		n := copy(p, s.rem)
+		s.rem = s.rem[n:]
+		s.remMu.Unlock()
+		return n, nil
+	}
+	s.remMu.Unlock()
 	for {
+		var data []byte
 		select {
-		case data, ok := <-s.in:
+		case d, ok := <-s.in:
 			if !ok {
 				return 0, io.EOF
 			}
-			n := copy(p, data)
-			return n, nil
+			data = d
 		case <-s.done:
 			// drain anything still queued, then report EOF
 			select {
-			case data, ok := <-s.in:
+			case d, ok := <-s.in:
 				if !ok {
 					return 0, io.EOF
 				}
-				n := copy(p, data)
-				return n, nil
+				data = d
 			default:
 				return 0, io.EOF
 			}
 		}
+		n := copy(p, data)
+		s.remMu.Lock()
+		s.rem = data[n:]
+		s.remMu.Unlock()
+		return n, nil
 	}
 }
 

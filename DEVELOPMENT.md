@@ -1,6 +1,6 @@
 # wrtunnel 开发全过程记录
 
-> 本文记录 wrtunnel 从立项到 v2.2.0 的完整开发历程：需求来源、架构决策、每个版本做了什么、
+> 本文记录 wrtunnel 从立项到 v2.2.1 的完整开发历程：需求来源、架构决策、每个版本做了什么、
 > 发现并修复的关键 bug、测试方法论与已知限制。作为项目的技术档案与后续迭代的上下文。
 
 ## 0. 项目概况
@@ -9,7 +9,7 @@
 | --- | --- |
 | 产品 | wrtunnel —— 基于 WebRTC 的内网穿透 / 端口转发工具 |
 | 语言 | Go（单二进制，CGO 关闭，纯静态编译） |
-| 版本 | v2.2.0（本档记录终点） |
+| 版本 | v2.2.1（本档记录终点） |
 | 依赖 | gorilla/websocket、pion/webrtc/v3 及其传递依赖 |
 | 参考 | [pojntfx/weron](https://github.com/pojntfx/weron)（架构启发，代码为自研实现） |
 | 核心特性 | 免组网（双方主动连出到信令服务器）、P2P 优先 + relay 兜底、
@@ -282,6 +282,31 @@ io.Copy 默认 32KB 缓冲 > 16KB 帧上限，接收端 readLoop 缓冲不足 �
   同链路 TCP+UDP 混合；
 - 全量回归 5 测试包全绿，gofmt/vet 干净，11 平台重建。
 
+## 8.6 v2.2.1 —— 第二次两遍全量审查（正确性/生命周期/泄漏专项）
+
+**需求背景**：要求完整分析并审核源代码至少两遍，做必要优化。第一遍逐模块通读全部源码
+（main/wire/mux/signal/tunnel+udp/console/panel），第二遍专项审并发、生命周期与资源释放。
+
+### 修复清单（全部实施并验证）
+
+| 严重度 | 问题 | 修复 |
+| --- | --- | --- |
+| 严重 | mux `stream.Read` 小缓冲丢尾：读取缓冲 < 帧长时尾部静默丢弃（小缓冲读者随机丢数据） | 余量缓冲续传 + 7 字节小缓冲回归测试 |
+| 严重 | 对端离线（bye）资源泄漏：removeLink 只删 map，PC/DC/mux/UDP 层滞留 | 统一 shutdown() 全量拆除，noteFailure 复用 |
+| 中 | 重连 writer goroutine 泄漏：每次断线重连泄漏一个阻塞在旧通道的 goroutine | writerDone 退出信号；同时消除 ctx.Done 后向已关闭通道发送的 panic 风险 |
+| 中 | 服务端 janitor 期待过期后 parked 通道（TCP+UDP 两张表）永久滞留 | 过期时同步关闭删除 |
+| 中 | 管理 API 重复建同名社区 → 持久化配置累积重复行 | 按 ID 替换 + 回归测试 |
+| 低 | 删社区不拆 UDP 桥（只扫 TCP 桥表） | 两张表都扫 |
+| 低 | 控制台看不到 UDP 桥 | Status 以 relay-udp 模式列出 |
+| 死代码 | WriteFrameSafe（零调用）、stream.mu、udpSession.closed | 删除 |
+
+### 未采纳项（评估后保留现状）
+
+- WriteFrame 的 per-frame 堆分配可用 sync.Pool 优化：基准测试显示分配非瓶颈（24MB/s
+  回环），复杂度收益比不高，列为候选；
+- FrameOpen 时 opener 拨号（最长 5s）阻塞 readLoop：若改为异步需引入“连接中”状态
+  并缓存后续数据帧，复杂度大且正确收益小，保留同步语义。
+
 ## 9. 已知限制与未验证项（如实声明）
 
 - **race detector 未运行**：本机（云电脑）无 C 工具链，并发正确性靠人工多遍审查 + 行为测试保障；
@@ -312,6 +337,7 @@ io.Copy 默认 32KB 缓冲 > 16KB 帧上限，接收端 readLoop 缓冲不足 �
 | v2.0.1 | 全量测试 | 19+17 测试体系全绿、死代码清理、文案同步 |
 | v2.1.0 | RustDesk 借鉴 | mux 不丢帧 + 别名 bug 修复、Disconnected 瞬态化、relay 限流、通道模式校验、内置默认 STUN |
 | v2.2.0 | rtctunnel 借鉴 | UDP 转发（不可靠 DC + 会话层）、mux 大帧 bug 修复、吞吐基准脚本、3.0 独立信令密钥设计定型 |
+| v2.2.1 | 全量审查 | mux 小缓冲丢尾、离线资源泄漏、重连 goroutine 泄漏、服务端 parked/重复行/UDP 桥三处 |
 
 ## 11. 后续候选方向
 

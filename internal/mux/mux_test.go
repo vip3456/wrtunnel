@@ -171,6 +171,61 @@ func TestMuxLargeWriteSplitsFrames(t *testing.T) {
 	}
 }
 
+// TestMuxReadSmallBufferNoTruncation verifies that reading with a
+// buffer smaller than one frame serves the payload in chunks instead
+// of silently dropping the tail bytes (fixed in the v2.2.1 review: the
+// old Read discarded whatever did not fit into p).
+func TestMuxReadSmallBufferNoTruncation(t *testing.T) {
+	a1, a2 := dcChanPair()
+
+	p1, p2 := net.Pipe()
+	defer p1.Close()
+	defer p2.Close()
+
+	m2 := New(a2, func(stream uint32, service uint16) io.ReadWriteCloser {
+		return p1
+	})
+	defer m2.Close()
+
+	payload := make([]byte, 4096)
+	for i := range payload {
+		payload[i] = byte('A' + i%26)
+	}
+
+	m1 := New(a1, nil)
+	defer m1.Close()
+	s, err := m1.Open(8080)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// responder side: the open handler pipes from the local endpoint
+	// (p1) back toward the initiator, so writing into p2 sends the
+	// payload to m1's stream
+	go func() {
+		if _, err := p2.Write(payload); err != nil {
+			t.Errorf("write: %v", err)
+		}
+	}()
+
+	// collect the whole payload through 7-byte reads
+	got := make([]byte, 0, len(payload))
+	buf := make([]byte, 7)
+	deadline := time.Now().Add(10 * time.Second)
+	for len(got) < len(payload) && time.Now().Before(deadline) {
+		n, err := s.Read(buf)
+		if n > 0 {
+			got = append(got, buf[:n]...)
+		}
+		if err != nil && err != io.EOF {
+			t.Fatalf("read: %v", err)
+		}
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("small-buffer read lost data: got %d of %d bytes", len(got), len(payload))
+	}
+}
+
 // TestMuxSlowConsumerNoDataLoss verifies that a slow downstream consumer
 // never causes frame drops: the mux read loop must apply backpressure
 // (blocking delivery) instead of silently discarding payloads, which

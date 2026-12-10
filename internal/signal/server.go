@@ -393,13 +393,17 @@ func (s *Server) removeCommunityBridges(conns map[string]*clientConn) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var victims []string
-	for key, b := range s.bridges {
-		if _, ok := conns[b.a]; ok {
-			victims = append(victims, key)
-			continue
-		}
-		if _, ok := conns[b.b]; ok {
-			victims = append(victims, key)
+	// both the TCP (mux) and UDP bridge tables must be scanned: a link
+	// whose TCP bridge already ended can still have a live UDP bridge
+	for _, bridges := range []map[string]*bridge{s.bridges, s.bridgesUDP} {
+		for key, b := range bridges {
+			if _, ok := conns[b.a]; ok {
+				victims = append(victims, key)
+				continue
+			}
+			if _, ok := conns[b.b]; ok {
+				victims = append(victims, key)
+			}
 		}
 	}
 	for _, key := range victims {
@@ -1177,14 +1181,21 @@ func (s *Server) janitor() {
 					if now.After(deadline) {
 						delete(expects, key)
 						parts := strings.SplitN(key, "|", 2)
-						if len(parts) == 2 {
-							for _, id := range parts {
-								if oc := s.conns[community][id]; oc != nil {
-									select {
-									case oc.out <- []byte(`{"t":"relay-fail"}`):
-									default:
-									}
+						for _, id := range parts {
+							if oc := s.conns[community][id]; oc != nil {
+								select {
+								case oc.out <- []byte(`{"t":"relay-fail"}`):
+								default:
 								}
+							}
+						}
+						// also drop channels parked for this bridge: with the
+						// expectation expired they will never pair, and letting
+						// them linger leaks a data channel per abandoned bridge
+						for _, parked := range []map[string]io.ReadWriteCloser{s.parked, s.parkedUDP} {
+							if dc, ok := parked[key]; ok {
+								delete(parked, key)
+								_ = dc.Close()
 							}
 						}
 					}
@@ -1353,12 +1364,24 @@ func (s *Server) Status() console.Status {
 		return clients[i].ID < clients[j].ID
 	})
 
-	links := make([]console.Link, 0, len(s.bridges))
+	links := make([]console.Link, 0, len(s.bridges)+len(s.bridgesUDP))
 	for _, b := range s.bridges {
 		links = append(links, console.Link{
 			A:         b.a,
 			B:         b.b,
 			Mode:      "relay",
+			BytesUp:   b.bytesUp.Load(),
+			BytesDown: b.bytesDown.Load(),
+			Since:     b.since,
+		})
+	}
+	// UDP bridges are reported with a distinct mode so the console can
+	// tell the two bridge kinds apart
+	for _, b := range s.bridgesUDP {
+		links = append(links, console.Link{
+			A:         b.a,
+			B:         b.b,
+			Mode:      "relay-udp",
 			BytesUp:   b.bytesUp.Load(),
 			BytesDown: b.bytesDown.Load(),
 			Since:     b.since,
@@ -1485,7 +1508,19 @@ func (s *Server) handleManagement(w http.ResponseWriter, r *http.Request) {
 		c := &Community{ID: community, Password: password, Persistent: true, Key: wire.RandomID(24)}
 		s.upsertCommunity(c)
 		s.cfgMu.Lock()
-		s.cfg.Communities = append(s.cfg.Communities, *c)
+		// replace instead of append: repeated creates of the same id
+		// must not pile up duplicate rows in the persisted config
+		replaced := false
+		for i := range s.cfg.Communities {
+			if s.cfg.Communities[i].ID == community {
+				s.cfg.Communities[i] = *c
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			s.cfg.Communities = append(s.cfg.Communities, *c)
+		}
 		s.cfgMu.Unlock()
 		_ = s.SaveConfig(s.cfgPath)
 		s.logEvent("community-created", community, "")

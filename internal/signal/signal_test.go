@@ -73,6 +73,40 @@ func TestHelloServicesUDP(t *testing.T) {
 	readMsgContaining(t, c2, "clientA", 3*time.Second)
 }
 
+// TestCommunityCreateNoDuplicateRows verifies that re-creating an
+// existing community replaces its persisted row instead of appending
+// a duplicate (fixed in the v2.2.1 review).
+func TestCommunityCreateNoDuplicateRows(t *testing.T) {
+	srv, hs := newTestServer(t)
+	srv.SetConfigPath(t.TempDir() + "/config.json")
+
+	for i := 0; i < 3; i++ {
+		req, _ := http.NewRequest(http.MethodPost, hs.URL+"/api/communities?community=home&password=pw"+fmt.Sprint(i), nil)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("create #%d: %s", i, resp.Status)
+		}
+	}
+
+	cfg, err := LoadConfig(srv.cfgPath, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, c := range cfg.Communities {
+		if c.ID == "home" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("expected exactly 1 persisted row for community home, got %d", n)
+	}
+}
+
 func TestCommunityAuth(t *testing.T) {
 	_, hs := newTestServer(t)
 

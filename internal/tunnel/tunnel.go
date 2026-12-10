@@ -391,17 +391,26 @@ func (t *Tunnel) runSession(ctx context.Context, services, servicesUDP []string)
 	t.wsOut = make(chan []byte, 128)
 	t.wsMu.Unlock()
 
-	// writer goroutine
+	// writer goroutine; it must exit when the session ends, not only
+	// when the whole tunnel shuts down — otherwise every reconnect leaks
+	// one goroutine blocked on the old channel forever.
 	writerErr := make(chan error, 1)
+	writerDone := make(chan struct{})
 	go func() {
 		out := t.wsOut
-		for msg := range out {
-			if err := conn.WriteMessage(websocket.TextMessage, msg); err != nil {
-				writerErr <- err
+		for {
+			select {
+			case msg := <-out:
+				if err := conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+					writerErr <- err
+					return
+				}
+			case <-writerDone:
 				return
 			}
 		}
 	}()
+	defer close(writerDone)
 
 	// introduce ourselves
 	hello, _ := json.Marshal(wire.Control{Type: wire.CtrlHello, ID: t.me, Services: services, ServicesUDP: servicesUDP})
@@ -437,7 +446,12 @@ func (t *Tunnel) runSession(ctx context.Context, services, servicesUDP []string)
 		select {
 		case <-ctx.Done():
 			t.sendRaw([]byte(`{"t":"bye"}`))
-			close(t.wsOut)
+			// t.wsOut is intentionally NOT closed: late callbacks (ICE
+			// candidates from links that are still tearing down) may
+			// still call sendRaw, and a send to a closed channel would
+			// panic the process. The writer goroutine exits via
+			// writerDone (deferred below); the channel itself is simply
+			// abandoned and garbage-collected.
 			return ctx.Err()
 		case err := <-writerErr:
 			return err
@@ -1107,6 +1121,22 @@ func (l *link) noteFailure() {
 	}
 	wasMode := l.mode
 	l.mode = "down"
+	l.shutdownLocked()
+	retry := l.onFailure
+	l.mu.Unlock()
+
+	if l.log != nil {
+		l.log("link to %s DOWN (was %s); retrying in %s", l.peer, wasMode, retryAfterFailure)
+	}
+	if retry != nil {
+		retry()
+	}
+}
+
+// shutdownLocked closes every resource of the link: data channels, mux,
+// UDP session layer and the peer connection. The caller holds l.mu (or
+// has otherwise exclusive access to the link).
+func (l *link) shutdownLocked() {
 	if l.dc != nil {
 		_ = l.dc.Close()
 	}
@@ -1123,15 +1153,14 @@ func (l *link) noteFailure() {
 		_ = l.pc.Close()
 		l.pc = nil
 	}
-	retry := l.onFailure
-	l.mu.Unlock()
+}
 
-	if l.log != nil {
-		l.log("link to %s DOWN (was %s); retrying in %s", l.peer, wasMode, retryAfterFailure)
-	}
-	if retry != nil {
-		retry()
-	}
+// shutdown tears the link down without scheduling a retry.
+func (l *link) shutdown() {
+	l.mu.Lock()
+	l.mode = "down"
+	l.shutdownLocked()
+	l.mu.Unlock()
 }
 
 func (l *link) setHaveRemote() {
@@ -1164,8 +1193,17 @@ func (t *Tunnel) linkFor(peer string) *link {
 
 func (t *Tunnel) removeLink(peer string) {
 	t.mu.Lock()
-	delete(t.links, peer)
+	l, ok := t.links[peer]
+	if ok {
+		delete(t.links, peer)
+	}
 	t.mu.Unlock()
+	if !ok {
+		return
+	}
+	// tear everything down: leaving the peer connection open would leak
+	// the PC, its data channels and the mux until ICE times out
+	l.shutdown()
 }
 
 func (t *Tunnel) dropLink(peer string, err error) {
